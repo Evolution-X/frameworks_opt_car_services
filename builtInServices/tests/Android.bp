@@ -10,6 +10,7 @@ android_test {
 
     srcs: [
         "src/**/*.java",
+        "src/**/*.kt",
     ],
 
     platform_apis: true,
@@ -34,6 +35,7 @@ android_test {
         "androidx.test.ext.junit",
         "androidx.test.rules",
         "androidx.test.uiautomator_uiautomator",
+        "mockito-kotlin2",
         "mockito-target-extended-minus-junit4",
         "services.core",
         "testng",
@@ -41,6 +43,7 @@ android_test {
         "car-frameworks-service.impl",
         "flag-junit",
         "compatibility-device-util-axt",
+        "wmtests-support",
     ],
 
     // mockito-target-extended dependencies

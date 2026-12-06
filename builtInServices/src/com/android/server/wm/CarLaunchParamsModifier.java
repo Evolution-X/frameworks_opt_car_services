@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2019 The Android Open Source Project
+ * Copyright (C) 2022 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,23 +16,30 @@
 
 package com.android.server.wm;
 
-import static com.android.server.wm.ActivityStarter.Request;
+import static android.app.WindowConfiguration.WINDOWING_MODE_FULLSCREEN;
+import static android.app.WindowConfiguration.WINDOWING_MODE_UNDEFINED;
 
+import static com.android.server.wm.LaunchParamsController.LaunchParamsModifier.PHASE_DISPLAY;
+import static com.android.server.wm.LaunchParamsController.LaunchParamsModifier.RESULT_SKIP;
+import static com.android.server.wm.LaunchParamsController.LaunchParamsModifier.RESULT_DONE;
+import static com.android.server.wm.LaunchParamsController.LaunchParamsModifier.RESULT_CONTINUE;
+
+import android.annotation.Hide;
 import android.annotation.NonNull;
 import android.annotation.Nullable;
 import android.annotation.UserIdInt;
 import android.app.ActivityOptions;
-import android.app.ActivityTaskManager;
-import android.content.Context;
+import android.car.builtin.util.Slogf;
+import android.content.ComponentName;
 import android.content.pm.ActivityInfo;
-import android.hardware.display.DisplayManager;
-import android.os.Handler;
-import android.os.Looper;
-import android.util.Pair;
-import android.view.Display;
+import android.os.IBinder;
+import android.util.Log;
 
-import com.android.server.LocalServices;
-import com.android.server.pm.UserManagerInternal;
+import com.android.car.internal.dep.Trace;
+import com.android.car.internal.util.IndentingPrintWriter;
+import com.android.server.wm.LaunchParamsController.DefaultLaunchParamsModifier;
+import com.android.server.wm.LaunchParamsController.LaunchParams;
+import com.android.window.flags.Flags;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -48,207 +55,225 @@ import java.util.List;
  * <p> The policy can only affect which display passenger users can use. Current user, assumed
  * to be a driver user, is allowed to launch any display always.</p>
  *
- * @hide
+  * <p><b>Developer Integration Guide & Pipeline Execution Order:</b></p>
+  * This modifier employs a pipeline of specialized, ordered handlers that implement the
+  * {@link CarLaunchHandler} interface. The handlers run sequentially in sorted execution order.
+  * Each handler computes modifications cumulatively (subsequent handlers can override or add
+  * onto the decisions made by earlier ones). Because they execute sequentially, modifications
+  * made by earlier handlers are fully visible to and can be inspected by subsequent handlers
+  * (enabling cooperative layout and security decisions).
+  *
+  * <p>Execution order values are defined as follows:</p>
+  * <ul>
+  *   <li><b>10 (DisplayRouting):</b> Resolves early display routing, like package/activity-mapped
+  *       persistent TDAs or container redirection extras.</li>
+  *   <li><b>20 (VirtualDisplaySecurity):</b> Validates virtual display security.
+  *       Runs *after* routing handlers to sandbox unprivileged background launches.</li>
+  *   <li><b>30 (MumdPolicy):</b> Enforces user-to-display profile boundaries. Resolves fallbacks
+  *       and redirects passenger launches if a target display is disallowed.</li>
+  *   <li><b>40 (TaskRouting):</b> Handles committed/persistent root task mapping,
+  *       adjacent launches, and custom task launch behaviors (reparent-to-source,
+  *       remain-in-source).</li>
+  *   <li><b>50 (SafeRegionBounds):</b> Sets bounds compatibility scaling flags on the
+  *       final resolved launch parameters if the targeted app requires scaling.</li>
+  * </ul>
+  *
+  * <p>When registering a new handler via {@code registerHandler()}, developer must:
+  * 1. Assign an execution order number corresponding to the logical pipeline dependency.
+  * 2. Pass the appropriate phase bitmask (e.g., {@code 1 << PHASE_DISPLAY} or {@code PHASE_BOUNDS})
+  * to declare in which layout phase the handler should execute.</p>
  */
-public final class CarLaunchParamsModifier implements LaunchParamsController.LaunchParamsModifier {
+@Hide
+public final class CarLaunchParamsModifier extends DefaultLaunchParamsModifier {
+    private static final String TAG = CarLaunchParamsModifier.class.getSimpleName();
+    private static final boolean DBG = Log.isLoggable(TAG, Log.DEBUG);
+    private static final int USER_NULL = -10000;
 
-    private final Context mContext;
+    private final CarLaunchUserAndDisplayResolver mResolver;
+    private final CarUserDisplayTopology mDisplayTopology;
+    private final CarLaunchUtils mLaunchUtils;
+    private final CarLaunchHandlerDisplayRouting mDisplayRoutingHandler;
+    private CarLaunchHandlerTaskRouting mTaskRoutingHandler;
+    private CarLaunchHandlerSafeRegionBounds mSafeRegionBoundsHandler;
+    private final List<HandlerRegistration> mRegistrations = new ArrayList<>();
 
-    private DisplayManager mDisplayManager;  // set only from init()
-    private ActivityTaskManagerService mAtm;  // set only from init()
-
-    private CarLaunchParamsModifierUpdatable mUpdatable;
-
-    // getFallbackDisplayAreasForActivity() can return the most 3 {@link TaskDisplayAreaWrapper}.
-    private final ArrayList<TaskDisplayAreaWrapper> mFallBackDisplayAreaList = new ArrayList<>(3);
-
-    /** Constructor. Can be constructed any time. */
-    public CarLaunchParamsModifier(Context context) {
-        // This can be very early stage. So postpone interaction with other system until init.
-        mContext = context;
+    public CarLaunchParamsModifier(CarUserDisplayTopology topology, CarLaunchUtils launchUtils) {
+        mDisplayTopology = topology;
+        mLaunchUtils = launchUtils;
+        mResolver = new CarLaunchUserAndDisplayResolver(mDisplayTopology, mLaunchUtils);
+        mDisplayRoutingHandler = new CarLaunchHandlerDisplayRouting(mLaunchUtils);
     }
 
-    public void setUpdatable(CarLaunchParamsModifierUpdatable updatable) {
-        mUpdatable = updatable;
-    }
+    public void setDependencies(CarDisplayCompatScaleProvider carDisplayCompatProvider,
+            CarServiceHelperTaskStackRepository carServiceHelperTaskStackRepository) {
+        mTaskRoutingHandler = new CarLaunchHandlerTaskRouting(mDisplayTopology, mLaunchUtils,
+                carServiceHelperTaskStackRepository);
+        mSafeRegionBoundsHandler = new CarLaunchHandlerSafeRegionBounds(carDisplayCompatProvider);
 
-    public CarLaunchParamsModifierInterface getBuiltinInterface() {
-        return mBuiltinInterface;
+        int displayPhaseMask = (1 << PHASE_DISPLAY)
+                | (1 << LaunchParamsController.LaunchParamsModifier.PHASE_BOUNDS);
+        registerHandler(mDisplayRoutingHandler, 10, displayPhaseMask);
+        registerHandler(new CarLaunchHandlerVirtualDisplaySecurity(mLaunchUtils), 20,
+                displayPhaseMask);
+        registerHandler(new CarLaunchHandlerMumdPolicy(mDisplayTopology, mLaunchUtils),
+                30, displayPhaseMask);
+        registerHandler(mTaskRoutingHandler, 40,
+                1 << LaunchParamsController.LaunchParamsModifier.PHASE_BOUNDS);
+        registerHandler(mSafeRegionBoundsHandler, 50,
+                1 << LaunchParamsController.LaunchParamsModifier.PHASE_BOUNDS);
     }
 
     /**
      * Initializes all internal stuffs. This should be called only after ATMS, DisplayManagerService
      * are ready.
      */
-    public void init() {
-        mAtm = (ActivityTaskManagerService) ActivityTaskManager.getService();
-        LaunchParamsController controller = mAtm.mTaskSupervisor.getLaunchParamsController();
+    public void init(ActivityTaskManagerService atm) {
+        final LaunchParamsController controller = atm.mTaskSupervisor.getLaunchParamsController();
         controller.registerModifier(this);
-        mDisplayManager = mContext.getSystemService(DisplayManager.class);
-        mDisplayManager.registerDisplayListener(mUpdatable.getDisplayListener(),
-                new Handler(Looper.getMainLooper()));
     }
 
-    /** Notifies user visibility changed. */
-    public void handleUserVisibilityChanged(int userId, boolean visible) {
-        mUpdatable.handleUserVisibilityChanged(userId, visible);
+    private void registerHandler(CarLaunchHandler handler, int executionOrder, int phaseMask) {
+        mRegistrations.add(new HandlerRegistration(handler, executionOrder, phaseMask));
+        mRegistrations.sort(java.util.Comparator.comparingInt(HandlerRegistration::executionOrder));
     }
 
-    /** Notifies user switching. */
-    public void handleUserStarting(@UserIdInt int startingUserId) {
-        mUpdatable.handleUserStarting(startingUserId);
-    }
+    record HandlerRegistration(
+            CarLaunchHandler handler,
+            int executionOrder,
+            int phaseMask
+    ) {}
 
-    /** Notifies user switching. */
-    public void handleCurrentUserSwitching(@UserIdInt int newUserId) {
-        mUpdatable.handleCurrentUserSwitching(newUserId);
-    }
-
-    /** Notifies user stopped. */
-    public void handleUserStopped(@UserIdInt int stoppedUser) {
-        mUpdatable.handleUserStopped(stoppedUser);
-    }
-
-    /**
-     * Decides display to assign while an Activity is launched.
-     *
-     * <p>For current user (=driver), launching to any display is allowed as long as system
-     * allows it.</p>
-     *
-     * <p>For private display, do not change anything as private display has its own logic.</p>
-     *
-     * <p>For passenger displays, only run in allowed displays. If requested display is not
-     * allowed, change to the 1st allowed display.</p>
-     */
     @Override
     @Result
     public int onCalculate(@Nullable Task task, @Nullable ActivityInfo.WindowLayout layout,
             @Nullable ActivityRecord activity, @Nullable ActivityRecord source,
-            ActivityOptions options, @Nullable Request request, int phase,
-            LaunchParamsController.LaunchParams currentParams,
-            LaunchParamsController.LaunchParams outParams) {
-        CalculateParams params = CalculateParams.create(task, layout, activity, source,
-                options, request, phase, currentParams, outParams, mAtm.mSupportsMultiDisplay);
-        return mUpdatable.calculate(params);
+            @Nullable ActivityOptions options, @Nullable ActivityStarter.Request request,
+            @Phase int phase, LaunchParams currentParams, LaunchParams outParams) {
+        Trace.beginSection("CarLaunchParamsModifier-calculate");
+        initLogBuilder("CarLaunchParamsModifier", phase, task, activity);
+        final int result = calculate(task, layout, activity, source, options, request, phase,
+                currentParams, outParams);
+        mResult = result;
+        outputLog();
+        Trace.endSection();
+        return result;
     }
 
-    @Nullable
-    private TaskDisplayAreaWrapper getDefaultTaskDisplayAreaOnDisplay(int displayId) {
-        if (displayId == Display.INVALID_DISPLAY) {
-            return null;
+    @Result
+    private int calculate(@Nullable Task task, @Nullable ActivityInfo.WindowLayout layout,
+            @Nullable ActivityRecord activity, @Nullable ActivityRecord source,
+            @Nullable ActivityOptions options, @Nullable ActivityStarter.Request request,
+            @Phase int phase, LaunchParams currentParams, LaunchParams outParams) {
+        int launchUserId = mResolver.resolveUserId(task, activity, request);
+        if (launchUserId == USER_NULL) {
+            Slogf.w(TAG, "onCalculate, cannot decide user");
+            return RESULT_SKIP;
         }
-        DisplayContent dc = mAtm.mRootWindowContainer.getDisplayContentOrCreate(displayId);
-        if (dc == null) {
-            return null;
+
+        TaskDisplayArea resolvedOriginalDisplayArea = mResolver.resolveOriginalDisplayArea(
+                launchUserId, options, source, currentParams, this::appendLog);
+
+        CarLaunchRequestContext context = new CarLaunchRequestContext(
+                task, layout, activity, source, options, request, currentParams,
+                launchUserId, resolvedOriginalDisplayArea);
+
+        int activePhaseMask = (1 << phase);
+        boolean respectPhaseFlag = Flags.respectDisplayPhaseInModifiers();
+
+        // Legacy Fallback: When the feature flag is disabled, we execute all handlers
+        // concurrently across both PHASE_DISPLAY and PHASE_BOUNDS in a single pass.
+        if (!respectPhaseFlag) {
+            activePhaseMask |= (1 << PHASE_DISPLAY)
+                    | (1 << LaunchParamsController.LaunchParamsModifier.PHASE_BOUNDS);
         }
-        return TaskDisplayAreaWrapper.create(dc.getDefaultTaskDisplayArea());
+
+        // Execute the handler registry loop.
+        for (int i = 0, size = mRegistrations.size(); i < size; i++) {
+            HandlerRegistration reg = mRegistrations.get(i);
+            if ((reg.phaseMask() & activePhaseMask) != 0) {
+                reg.handler().handleLaunch(context, outParams);
+            }
+        }
+
+        boolean displayAreaChanged = outParams.mPreferredTaskDisplayArea != null
+                && outParams.mPreferredTaskDisplayArea != resolvedOriginalDisplayArea;
+        boolean preferredRootTaskApplied = outParams.mPreferredRootTask != null;
+        boolean needsSafeRegionApplied = outParams.mNeedsSafeRegionBounds != null
+                && outParams.mNeedsSafeRegionBounds;
+
+        if (displayAreaChanged && (!respectPhaseFlag || phase != PHASE_DISPLAY) && options != null
+                && options.getLaunchWindowingMode() != WINDOWING_MODE_UNDEFINED) {
+            // displayAreaChanged is always true for a launch on passenger display. In order to set
+            // the windowing mode correctly, we need to evaluate the requested launch mode against
+            // the target display area's windowing mode and override it if necessary to avoid
+            // incompatible layouts.
+            int launchMode = options.getLaunchWindowingMode();
+
+            final boolean isNonRootLeafTask = task != null && !task.isRootTask();
+            if (launchMode == WINDOWING_MODE_FULLSCREEN
+                    && isNonRootLeafTask
+                    && task.getRootTask() != null
+                    && task.getRootTask().inMultiWindowMode()) {
+                launchMode = WINDOWING_MODE_UNDEFINED;
+            }
+
+            TaskDisplayArea targetTda = outParams.mPreferredTaskDisplayArea;
+            if (targetTda != null && launchMode == targetTda.getWindowingMode()
+                    && !shouldUpdateExistingTaskWindowingMode(task, launchMode)) {
+                outParams.mWindowingMode = WINDOWING_MODE_UNDEFINED;
+            } else {
+                outParams.mWindowingMode = launchMode;
+            }
+        }
+
+        final int result;
+        if (displayAreaChanged || preferredRootTaskApplied) {
+            result = RESULT_DONE;
+        } else if (needsSafeRegionApplied) {
+            result = RESULT_CONTINUE;
+        } else {
+            result = RESULT_SKIP;
+        }
+        return result;
+    }
+
+    public int setPersistentActivity(ComponentName activity, int displayId, int featureId) {
+        return mDisplayRoutingHandler.setPersistentActivity(activity, displayId, featureId);
+    }
+
+    public void setLaunchBehaviorForRootTask(IBinder rootTaskToken, int behavior) {
+        if (mTaskRoutingHandler != null) {
+            mTaskRoutingHandler.setLaunchBehaviorForRootTask(rootTaskToken, behavior);
+        }
+    }
+
+    public void setPersistentActivityOnRootTask(
+            @NonNull List<ComponentName> activities, IBinder rootTaskToken, @UserIdInt int userId) {
+        if (mTaskRoutingHandler != null) {
+            mTaskRoutingHandler.setPersistentActivityOnRootTask(activities, rootTaskToken, userId);
+        }
+    }
+
+    public void dump(IndentingPrintWriter writer) {
+        writer.println(TAG);
+        writer.increaseIndent();
+        mDisplayRoutingHandler.dump(writer);
+        if (mTaskRoutingHandler != null) {
+            mTaskRoutingHandler.dump(writer);
+        }
+        writer.decreaseIndent();
     }
 
     /**
-     * Calculates the default {@link TaskDisplayAreaWrapper} for a task. We attempt to put
-     * the activity within the same display area if possible. The strategy is to find the display
-     * in the following order:
+     * Checks if the windowing mode of an existing task should be updated.
      *
-     * <ol>
-     *     <li>The display area of the top activity from the launching process will be used</li>
-     *     <li>The display area of the top activity from the real launching process will be used
-     *     </li>
-     *     <li>Default display area from the associated root window container.</li>
-     * </ol>
-     * @param activityRecordWrapper the activity being started
-     * @param requestWrapper optional {@link RequestWrapper} made to start the activity record
-     * @return the list of {@link TaskDisplayAreaWrapper} to house the task
+     * @param task the task to check
+     * @param launchMode the requested launch windowing mode
+     * @return {@code true} if the windowing mode should be updated, {@code false} otherwise
      */
-    private List<TaskDisplayAreaWrapper> getFallbackDisplayAreasForActivity(
-            @Nullable ActivityRecordWrapper activityRecordWrapper,
-            @Nullable RequestWrapper requestWrapper) {
-        ActivityRecord activityRecord = activityRecordWrapper != null
-                ? activityRecordWrapper.getActivityRecord() : null;
-        Request request = requestWrapper != null ? requestWrapper.getRequest() : null;
-        mFallBackDisplayAreaList.clear();
-
-        if (activityRecord != null) {
-            WindowProcessController controllerFromLaunchingRecord = mAtm.getProcessController(
-                    activityRecord.getLaunchedFromPid(), activityRecord.getLaunchedFromUid());
-            TaskDisplayArea displayAreaForLaunchingRecord = controllerFromLaunchingRecord == null
-                    ? null : controllerFromLaunchingRecord.getTopActivityDisplayArea();
-            if (displayAreaForLaunchingRecord != null) {
-                mFallBackDisplayAreaList.add(
-                        TaskDisplayAreaWrapper.create(displayAreaForLaunchingRecord));
-            }
-
-            WindowProcessController controllerFromProcess = mAtm.getProcessController(
-                    activityRecord.getProcessName(), activityRecord.getUid());
-            TaskDisplayArea displayAreaForRecord = controllerFromProcess == null ? null
-                    : controllerFromProcess.getTopActivityDisplayArea();
-            if (displayAreaForRecord != null) {
-                mFallBackDisplayAreaList.add(TaskDisplayAreaWrapper.create(displayAreaForRecord));
-            }
-        }
-
-        WindowProcessController controllerFromRequest =
-                request == null ? null : mAtm.getProcessController(request.realCallingPid,
-                        request.realCallingUid);
-        TaskDisplayArea displayAreaFromSourceProcess = controllerFromRequest == null ? null
-                : controllerFromRequest.getTopActivityDisplayArea();
-        if (displayAreaFromSourceProcess != null) {
-            mFallBackDisplayAreaList.add(
-                    TaskDisplayAreaWrapper.create(displayAreaFromSourceProcess));
-        }
-        return mFallBackDisplayAreaList;
+    private boolean shouldUpdateExistingTaskWindowingMode(Task task, int launchMode) {
+        return task != null
+                && task.getRequestedOverrideWindowingMode() != WINDOWING_MODE_UNDEFINED
+                && launchMode != task.getRequestedOverrideWindowingMode();
     }
-
-    @Nullable
-    private TaskDisplayAreaWrapper findTaskDisplayArea(int displayId, int featureId) {
-        DisplayContent display = mAtm.mRootWindowContainer.getDisplayContent(displayId);
-        if (display == null) {
-            return null;
-        }
-        TaskDisplayArea tda = display.getItemFromTaskDisplayAreas(
-                displayArea -> displayArea.mFeatureId == featureId ? displayArea : null);
-        return TaskDisplayAreaWrapper.create(tda);
-    }
-
-    private final CarLaunchParamsModifierInterface mBuiltinInterface =
-            new CarLaunchParamsModifierInterface() {
-        @Nullable
-        @Override
-        public TaskDisplayAreaWrapper findTaskDisplayArea(int displayId, int featureId) {
-            return CarLaunchParamsModifier.this.findTaskDisplayArea(displayId, featureId);
-        }
-
-        @Nullable
-        @Override
-        public TaskDisplayAreaWrapper getDefaultTaskDisplayAreaOnDisplay(int displayId) {
-            return CarLaunchParamsModifier.this.getDefaultTaskDisplayAreaOnDisplay(displayId);
-        }
-
-        @NonNull
-        @Override
-        public List<TaskDisplayAreaWrapper> getFallbackDisplayAreasForActivity(
-                @Nullable ActivityRecordWrapper activityRecord, @Nullable RequestWrapper request) {
-            return CarLaunchParamsModifier.this.getFallbackDisplayAreasForActivity(
-                    activityRecord, request);
-        }
-
-        @NonNull
-        @Override
-        public Pair<Integer, Integer> getCurrentAndTargetUserIds() {
-            return mAtm.mAmInternal.getCurrentAndTargetUserIds();
-        }
-
-        @Override
-        public int getUserAssignedToDisplay(int displayId) {
-            UserManagerInternal umi = LocalServices.getService(UserManagerInternal.class);
-            int userId = umi.getUserAssignedToDisplay(displayId);
-            return userId;
-        }
-
-        @Override
-        public int getMainDisplayAssignedToUser(int userId) {
-            UserManagerInternal umi = LocalServices.getService(UserManagerInternal.class);
-            int displayId = umi.getMainDisplayAssignedToUser(userId);
-            return displayId;
-        }
-    };
 }

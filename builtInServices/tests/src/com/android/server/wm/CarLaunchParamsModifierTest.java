@@ -16,6 +16,8 @@
 
 package com.android.server.wm;
 
+import static android.app.WindowConfiguration.WINDOWING_MODE_FULLSCREEN;
+import static android.app.WindowConfiguration.WINDOWING_MODE_UNDEFINED;
 import static android.view.Display.DEFAULT_DISPLAY;
 import static android.view.Display.FLAG_PRIVATE;
 import static android.view.Display.FLAG_TRUSTED;
@@ -27,6 +29,8 @@ import static com.android.dx.mockito.inline.extended.ExtendedMockito.doReturn;
 import static com.android.dx.mockito.inline.extended.ExtendedMockito.mockitoSession;
 import static com.android.dx.mockito.inline.extended.ExtendedMockito.spyOn;
 import static com.android.dx.mockito.inline.extended.ExtendedMockito.when;
+import static com.android.server.wm.LaunchParamsController.LaunchParamsModifier.PHASE_BOUNDS;
+import static com.android.server.wm.LaunchParamsController.LaunchParamsModifier.PHASE_DISPLAY;
 
 import static com.google.common.truth.Truth.assertThat;
 
@@ -36,12 +40,14 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertThrows;
 
 import android.annotation.UserIdInt;
 import android.app.ActivityManager;
 import android.app.ActivityOptions;
 import android.app.ActivityTaskManager;
+import android.app.role.RoleManager;
 import android.car.app.CarActivityManager;
 import android.content.ComponentName;
 import android.content.Context;
@@ -50,8 +56,12 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
 import android.content.res.Configuration;
 import android.hardware.display.DisplayManager;
+import android.os.IBinder;
 import android.os.ServiceSpecificException;
 import android.os.UserHandle;
+import android.platform.test.annotations.DisableFlags;
+import android.platform.test.annotations.EnableFlags;
+import android.platform.test.flag.junit.SetFlagsRule;
 import android.view.Display;
 import android.view.SurfaceControl;
 import android.window.DisplayAreaOrganizer;
@@ -64,25 +74,37 @@ import com.android.server.display.color.ColorDisplayService;
 import com.android.server.input.InputManagerService;
 import com.android.server.pm.UserManagerInternal;
 import com.android.server.policy.WindowManagerPolicy;
+import com.android.window.flags.Flags;
 
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Ignore;
+import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockitoSession;
 import org.mockito.quality.Strictness;
 
+import java.util.List;
 import java.util.function.Function;
 
 /**
  * Tests for {@link CarLaunchParamsModifier}
  * Build/Install/Run:
- *  atest FrameworkOptCarServicesUpdatableTest:CarLaunchParamsModifierUpdatableTest
+ *  atest FrameworkOptCarServicesTest:CarLaunchParamsModifierTest
  */
 @RunWith(AndroidJUnit4.class)
-public class CarLaunchParamsModifierUpdatableTest {
+public class CarLaunchParamsModifierTest {
+    private static final String NAMESPACE_KEY = "android.car.systemui.caractivityinterceptor";
+    private static final String LAUNCH_CONTAINER_FOR_REDIRECTED_LAUNCH =
+            NAMESPACE_KEY + ".launch_container_for_redirected_launch";
+    private static final String LAUNCH_REDIRECT_ON_CONTAINER =
+            NAMESPACE_KEY + ".launch_redirect_on_container";
+    @Rule
+    public final SetFlagsRule mSetFlagsRule = new SetFlagsRule();
+
     // TODO(b/262267582): Use these constants directly in the tests and remove the corresponding
     // mock variables.
     private static final int PASSENGER_DISPLAY_ID_10 = 10;
@@ -92,11 +114,13 @@ public class CarLaunchParamsModifierUpdatableTest {
     private static final int OVERLAY_DISPLAY_ID_3 = 3;
     private static final int FEATURE_MAP_ID = 1111;
 
+    private static final int TEST_USER_ID = 10001;
+    private static final int TEST_USER_ID_2 = 10002;
+
     private MockitoSession mMockingSession;
 
+    private CarUserDisplayTopology mDisplayTopology;
     private CarLaunchParamsModifier mModifier;
-    private CarLaunchParamsModifierUpdatableImpl mUpdatable;
-    private CarLaunchParamsModifierInterface mBuiltin;
 
     private Context mContext;
     private WindowManagerService mWindowManagerService;
@@ -146,7 +170,7 @@ public class CarLaunchParamsModifierUpdatableTest {
     @Mock
     private Display mDisplay99Random;
     @Mock
-    private CarDisplayCompatScaleProviderUpdatableImpl mMockCarDisplayCompatScaleProvider;
+    private CarDisplayCompatScaleProvider mMockCarDisplayCompatScaleProvider;
     private TaskDisplayArea mDisplayArea99Random;
 
     private TaskDisplayArea mMapTaskDisplayArea;
@@ -157,7 +181,6 @@ public class CarLaunchParamsModifierUpdatableTest {
     private Task mTask;
     @Mock
     private ActivityInfo.WindowLayout mWindowLayout;
-    @Mock
     private ActivityRecord mActivityRecordActivity;
     @Mock
     private ActivityRecord mActivityRecordSource;
@@ -173,7 +196,9 @@ public class CarLaunchParamsModifierUpdatableTest {
     private Task mSourceRootTask;
 
     private WindowContainer.RemoteToken mSourceRootTaskToken;
+    private Task mMockTask;
     private CarServiceHelperTaskStackRepository mTaskStackRepository;
+    private RoleManager mRoleManager;
 
     private TaskDisplayArea mockDisplay(Display display, int displayId, int flags, int type) {
         when(mDisplayManager.getDisplay(displayId)).thenReturn(display);
@@ -190,6 +215,7 @@ public class CarLaunchParamsModifierUpdatableTest {
         when(mRootWindowContainer.getDisplayContent(displayId)).thenReturn(dc);
         when(mRootWindowContainer.getDisplayContentOrCreate(displayId)).thenReturn(dc);
         when(dc.getDisplay()).thenReturn(display);
+        when(dc.getDisplayId()).thenReturn(displayId);
         when(dc.getDefaultTaskDisplayArea()).thenReturn(defaultTaskDisplayArea);
         when(dc.isTrusted()).thenReturn((flags & FLAG_TRUSTED) == FLAG_TRUSTED);
         return defaultTaskDisplayArea;
@@ -200,6 +226,7 @@ public class CarLaunchParamsModifierUpdatableTest {
         mMockingSession = mockitoSession()
                 .initMocks(this)
                 .mockStatic(ActivityTaskManager.class)
+                .mockStatic(Task.class)
                 .strictness(Strictness.LENIENT)
                 .startMocking();
 
@@ -227,6 +254,8 @@ public class CarLaunchParamsModifierUpdatableTest {
         LocalServices.addService(UserManagerInternal.class, mUserManagerInternal);
         when(mUserManagerInternal.getUserAssignedToDisplay(anyInt()))
                 .thenReturn(UserHandle.USER_NULL);
+        when(mUserManagerInternal.getUserAssignedToDisplay(eq(Display.DEFAULT_DISPLAY)))
+                .thenReturn(0);
         when(mUserManagerInternal.getMainDisplayAssignedToUser(anyInt()))
                 .thenReturn(INVALID_DISPLAY);
 
@@ -236,6 +265,10 @@ public class CarLaunchParamsModifierUpdatableTest {
                 mActivityTaskManagerService, mock(DisplayWindowSettingsProvider.class),
                 new SurfaceControl.Transaction(), new SurfaceControl.Builder(),
                 mAppCompatConfiguration);
+        // WindowManagerService constructor would new RootWindowContainer, RootWindowContainer
+        // constructor would update the mRootWindowContainer field in ActivityTaskSupervisor
+        // to point to itself. Therefore, we need to replace it here to use the mock for testing.
+        mActivityTaskSupervisor.mRootWindowContainer = mRootWindowContainer;
 
         mActivityTaskManagerService.mWindowManager = mWindowManagerService;
         mRootWindowContainer.mWindowManager = mWindowManagerService;
@@ -255,6 +288,7 @@ public class CarLaunchParamsModifierUpdatableTest {
             return callback.apply(mMapTaskDisplayArea);
         }).when(defaultDC).getItemFromTaskDisplayAreas(any());
         when(mActivityRecordSource.getDisplayContent()).thenReturn(defaultDC);
+        mActivityRecordSource.mDisplayContent = defaultDC;
 
         mDisplayArea10ForPassenger = mockDisplay(mDisplay10ForPassenger, PASSENGER_DISPLAY_ID_10,
                 FLAG_TRUSTED, /* type= */ 0);
@@ -269,38 +303,98 @@ public class CarLaunchParamsModifierUpdatableTest {
         mDisplayArea99Random = mockDisplay(mDisplay99Random, RANDOM_DISPLAY_ID_99,
                 FLAG_TRUSTED, /* type= */ 0);
 
-        mModifier = new CarLaunchParamsModifier(mContext);
-        mBuiltin = mModifier.getBuiltinInterface();
+        Display[] displays = new Display[]{mDisplay0ForDriver, mDisplay1Private,
+                mDisplay10ForPassenger, mDisplay11ForPassenger, mDisplay2Virtual,
+                mDisplay3Overlay, mDisplay99Random};
+        when(mDisplayManager.getDisplays()).thenReturn(displays);
+
+        mRoleManager = mock(RoleManager.class);
+        when(mContext.getSystemService(RoleManager.class)).thenReturn(mRoleManager);
+        when(mRoleManager.getRoleHoldersAsUser(eq(RoleManager.ROLE_HOME), any(UserHandle.class)))
+                .thenReturn(List.of("fakeHome"));
+
+        mDisplayTopology = new CarUserDisplayTopology(mContext);
+        mDisplayTopology.init(mActivityTaskManagerService);
+        CarLaunchUtils launchUtils = new CarLaunchUtils(mContext);
+        launchUtils.init(mActivityTaskManagerService);
+        mModifier = new CarLaunchParamsModifier(mDisplayTopology, launchUtils);
         mTaskStackRepository = new CarServiceHelperTaskStackRepository();
-        mUpdatable = new CarLaunchParamsModifierUpdatableImpl(mBuiltin,
-                mMockCarDisplayCompatScaleProvider, mTaskStackRepository);
-        mModifier.setUpdatable(mUpdatable);
-        mModifier.init();
+
+        mModifier.setDependencies(mMockCarDisplayCompatScaleProvider, mTaskStackRepository);
+        mModifier.init(mActivityTaskManagerService);
 
         when(mActivityRecordSource.getTask()).thenReturn(mSourceTask);
         when(mSourceTask.getRootTask()).thenReturn(mSourceRootTask);
 
         mSourceRootTaskToken = new WindowContainer.RemoteToken(mSourceRootTask);
         mSourceRootTask.mRemoteToken = mSourceRootTaskToken;
+
+
+
+        mMockTask = mock(Task.class);
+
+        when(mMockTask.getUserId()).thenAnswer(inv -> {
+            if (mTask != null) {
+                return mTask.mUserId;
+            }
+            return UserHandle.USER_SYSTEM;
+        });
+        when(mMockTask.getRootTask()).thenReturn(mMockTask);
+        when(mMockTask.getTask()).thenReturn(mSourceRootTask);
+        mMockTask.mRemoteToken = mSourceRootTaskToken;
+
+        TaskDisplayArea mockTDAWrapper = mock(TaskDisplayArea.class);
+        when(mMockTask.getTaskDisplayArea()).thenReturn(mockTDAWrapper);
+        TaskDisplayArea mockTDA = mock(TaskDisplayArea.class);
+        when(mockTDAWrapper.getTaskDisplayArea()).thenReturn(mockTDA);
+        when(mockTDA.getDisplayId()).thenReturn(DEFAULT_DISPLAY);
+
+        mockTask(mSourceRootTaskToken, DEFAULT_DISPLAY, UserHandle.USER_SYSTEM);
     }
 
     @After
     public void tearDown() {
-        WindowManagerServiceTestSupport.tearDownService();
-
         LocalServices.removeServiceForTest(ColorDisplayService.ColorDisplayServiceInternal.class);
+        WindowManagerServiceTestSupport.tearDownService();
         // If the exception is thrown during the MockingSession setUp, mMockingSession can be null.
         if (mMockingSession != null) {
             mMockingSession.finishMocking();
         }
     }
 
+    private Task mockTask(IBinder token, int displayId, int userId) {
+        Task mockTask = mock(Task.class);
+        TaskDisplayArea mockTdaWrapper = mock(TaskDisplayArea.class);
+
+        Display mockDisplay;
+        if (displayId == DEFAULT_DISPLAY) {
+            mockDisplay = mDisplay0ForDriver;
+        } else if (displayId == PASSENGER_DISPLAY_ID_10) {
+            mockDisplay = mDisplay10ForPassenger;
+        } else {
+            mockDisplay = mock(Display.class);
+            when(mockDisplay.getDisplayId()).thenReturn(displayId);
+        }
+
+        mockTask.mRemoteToken = (WindowContainer.RemoteToken) token;
+        when(mockTask.getTaskDisplayArea()).thenReturn(mockTdaWrapper);
+
+        when(mUserManagerInternal.getUserAssignedToDisplay(displayId)).thenReturn(userId);
+
+        return mockTask;
+    }
+
     private void assertDisplayIsAllowed(@UserIdInt int userId, Display display) {
         mTask.mUserId = userId;
-        mCurrentParams.mPreferredTaskDisplayArea = mBuiltin.getDefaultTaskDisplayAreaOnDisplay(
-                display.getDisplayId()).getTaskDisplayArea();
+        final int displayId = display.getDisplayId();
+        if (Flags.alignDisplayAreaResolution()) {
+            when(mActivityOptions.getLaunchDisplayId()).thenReturn(displayId);
+        } else {
+            mCurrentParams.mPreferredTaskDisplayArea = mRootWindowContainer
+                    .getDisplayContentOrCreate(displayId).getDefaultTaskDisplayArea();
+        }
         assertThat(mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
-                mActivityRecordSource, mActivityOptions, /* request= */ null , /* phase= */ 0,
+                mActivityRecordSource, mActivityOptions, /* request= */ null , PHASE_DISPLAY,
                 mCurrentParams, mOutParams))
                 .isEqualTo(LaunchParamsController.LaunchParamsModifier.RESULT_SKIP);
     }
@@ -309,13 +403,20 @@ public class CarLaunchParamsModifierUpdatableTest {
             Display displayAssigned) {
         assertThat(displayRequested.getDisplayId()).isNotEqualTo(displayAssigned.getDisplayId());
         mTask.mUserId = userId;
-        TaskDisplayArea requestedTaskDisplayArea = mBuiltin.getDefaultTaskDisplayAreaOnDisplay(
-                displayRequested.getDisplayId()).getTaskDisplayArea();
-        TaskDisplayArea assignedTaskDisplayArea = mBuiltin.getDefaultTaskDisplayAreaOnDisplay(
-                displayAssigned.getDisplayId()).getTaskDisplayArea();
-        mCurrentParams.mPreferredTaskDisplayArea = requestedTaskDisplayArea;
+        when(mMockTask.getUserId()).thenReturn(userId);
+        final int requestedDisplayId = displayRequested.getDisplayId();
+        final TaskDisplayArea requestedTaskDisplayArea = mRootWindowContainer
+                .getDisplayContentOrCreate(requestedDisplayId).getDefaultTaskDisplayArea();
+        final int assignedDisplayId = displayAssigned.getDisplayId();
+        final TaskDisplayArea assignedTaskDisplayArea = mRootWindowContainer
+                .getDisplayContentOrCreate(assignedDisplayId).getDefaultTaskDisplayArea();
+        if (Flags.alignDisplayAreaResolution()) {
+            when(mActivityOptions.getLaunchDisplayId()).thenReturn(requestedDisplayId);
+        } else {
+            mCurrentParams.mPreferredTaskDisplayArea = requestedTaskDisplayArea;
+        }
         assertThat(mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
-                mActivityRecordSource, mActivityOptions, /* request= */ null, /* phase= */ 0,
+                mActivityRecordSource, mActivityOptions, /* request= */ null, PHASE_DISPLAY,
                 mCurrentParams, mOutParams))
                 .isEqualTo(LaunchParamsController.LaunchParamsModifier.RESULT_DONE);
         assertThat(mOutParams.mPreferredTaskDisplayArea).isEqualTo(assignedTaskDisplayArea);
@@ -325,10 +426,11 @@ public class CarLaunchParamsModifierUpdatableTest {
             @UserIdInt int userId, TaskDisplayArea expectedDisplayArea) {
         if (mTask != null) {
             mTask.mUserId = userId;
+            when(mMockTask.getUserId()).thenReturn(userId);
         }
         mCurrentParams.mPreferredTaskDisplayArea = null;
         assertThat(mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
-                mActivityRecordSource, mActivityOptions, /* request= */ null, /* phase= */ 0,
+                mActivityRecordSource, mActivityOptions, /* request= */ null, PHASE_DISPLAY,
                 mCurrentParams, mOutParams))
                 .isEqualTo(LaunchParamsController.LaunchParamsModifier.RESULT_DONE);
         assertThat(mOutParams.mPreferredTaskDisplayArea).isEqualTo(expectedDisplayArea);
@@ -338,7 +440,7 @@ public class CarLaunchParamsModifierUpdatableTest {
         mTask.mUserId = userId;
         mCurrentParams.mPreferredTaskDisplayArea = null;
         assertThat(mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
-                mActivityRecordSource, mActivityOptions, /* request= */ null, /* phase= */ 0,
+                mActivityRecordSource, mActivityOptions, /* request= */ null, PHASE_DISPLAY,
                 mCurrentParams, mOutParams))
                 .isEqualTo(LaunchParamsController.LaunchParamsModifier.RESULT_SKIP);
         assertThat(mOutParams.mPreferredTaskDisplayArea).isNull();
@@ -356,11 +458,13 @@ public class CarLaunchParamsModifierUpdatableTest {
             intent.setClassName(packageName, className);
         }
 
-        return new ActivityRecord.Builder(mActivityTaskManagerService)
+        ActivityRecord record = new ActivityRecord.Builder(mActivityTaskManagerService)
                 .setIntent(intent)
                 .setActivityInfo(info)
                 .setConfiguration(new Configuration())
                 .build();
+        record.mDisplayContent = mRootWindowContainer.getDisplayContentOrCreate(DEFAULT_DISPLAY);
+        return record;
     }
 
     private ActivityRecord buildActivityRecord(String packageName, String className) {
@@ -379,15 +483,15 @@ public class CarLaunchParamsModifierUpdatableTest {
     @Test
     @SuppressWarnings("DirectInvocationOnMock")
     public void testPassengerChange_requiresDisplayCompat_needsSafeRegionBoundsTrue() {
-        mUpdatable.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
+        mDisplayTopology.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
                 mDisplay11ForPassenger.getDisplayId()});
 
         int passengerUserId1 = 100;
-        mUpdatable.setDisplayAllowListForUser(passengerUserId1,
+        mDisplayTopology.setDisplayAllowListForUser(passengerUserId1,
                 new int[]{mDisplay11ForPassenger.getDisplayId()});
 
         int passengerUserId2 = 101;
-        mUpdatable.setDisplayAllowListForUser(passengerUserId2,
+        mDisplayTopology.setDisplayAllowListForUser(passengerUserId2,
                 new int[]{mDisplay11ForPassenger.getDisplayId()});
 
         Intent intent = getDisplayCompatRequiredActivity();
@@ -395,6 +499,10 @@ public class CarLaunchParamsModifierUpdatableTest {
 
         // 11 not allowed, so reassigned to the 1st passenger display. This will return RESULT_DONE
         assertDisplayIsReassigned(passengerUserId1, mDisplay11ForPassenger, mDisplay10ForPassenger);
+
+        mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
+                mActivityRecordSource, mActivityOptions, /* request= */ null, PHASE_BOUNDS,
+                mCurrentParams, mOutParams);
         // Since activity is display compat, mNeedsSafeRegionBounds should be true
         assertThat(mOutParams.mNeedsSafeRegionBounds).isTrue();
     }
@@ -405,7 +513,7 @@ public class CarLaunchParamsModifierUpdatableTest {
         mActivityRecordActivity = buildActivityRecord(intent.getComponent(), intent);
 
         assertThat(mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
-                mActivityRecordSource, mActivityOptions, /* request= */ null, /* phase= */ 0,
+                mActivityRecordSource, mActivityOptions, /* request= */ null, PHASE_BOUNDS,
                 mCurrentParams, mOutParams))
                 .isEqualTo(LaunchParamsController.LaunchParamsModifier.RESULT_CONTINUE);
         assertThat(mOutParams.mNeedsSafeRegionBounds).isTrue();
@@ -448,7 +556,7 @@ public class CarLaunchParamsModifierUpdatableTest {
 
     @Test
     public void testAllowAllForDriverDuringBoot() {
-        mUpdatable.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
+        mDisplayTopology.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
                 mDisplay10ForPassenger.getDisplayId()});
 
         // USER_SYSTEM should be allowed always
@@ -458,27 +566,27 @@ public class CarLaunchParamsModifierUpdatableTest {
     @Ignore("b/429003504") // TODO(b/429003504): update the test
     @Test
     public void testAllowAllForDriverAfterUserSwitching() {
-        mUpdatable.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
+        mDisplayTopology.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
                 mDisplay10ForPassenger.getDisplayId()});
 
         final int driver1 = 10;
-        mModifier.handleCurrentUserSwitching(driver1);
+        mDisplayTopology.handleCurrentUserSwitching(driver1);
         assertAllDisplaysAllowedForUser(driver1);
         assertAllDisplaysAllowedForUser(UserHandle.USER_SYSTEM);
 
         final int driver2 = 10;
-        mModifier.handleCurrentUserSwitching(driver2);
+        mDisplayTopology.handleCurrentUserSwitching(driver2);
         assertAllDisplaysAllowedForUser(driver2);
         assertAllDisplaysAllowedForUser(UserHandle.USER_SYSTEM);
     }
 
     @Test
     public void testPassengerAllowed() {
-        mUpdatable.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
+        mDisplayTopology.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
                 mDisplay11ForPassenger.getDisplayId()});
 
         final int passengerUserId = 100;
-        mUpdatable.setDisplayAllowListForUser(passengerUserId,
+        mDisplayTopology.setDisplayAllowListForUser(passengerUserId,
                 new int[]{mDisplay10ForPassenger.getDisplayId()});
 
         assertDisplayIsAllowed(passengerUserId, mDisplay10ForPassenger);
@@ -486,17 +594,17 @@ public class CarLaunchParamsModifierUpdatableTest {
 
     @Test
     public void testPassengerChange() {
-        mUpdatable.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
+        mDisplayTopology.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
                 mDisplay11ForPassenger.getDisplayId()});
 
         int passengerUserId1 = 100;
-        mUpdatable.setDisplayAllowListForUser(passengerUserId1,
+        mDisplayTopology.setDisplayAllowListForUser(passengerUserId1,
                 new int[]{mDisplay11ForPassenger.getDisplayId()});
 
         assertDisplayIsAllowed(passengerUserId1, mDisplay11ForPassenger);
 
         int passengerUserId2 = 101;
-        mUpdatable.setDisplayAllowListForUser(passengerUserId2,
+        mDisplayTopology.setDisplayAllowListForUser(passengerUserId2,
                 new int[]{mDisplay11ForPassenger.getDisplayId()});
 
         assertDisplayIsAllowed(passengerUserId2, mDisplay11ForPassenger);
@@ -506,11 +614,11 @@ public class CarLaunchParamsModifierUpdatableTest {
 
     @Test
     public void testPassengerNotAllowed() {
-        mUpdatable.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
+        mDisplayTopology.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
                 mDisplay11ForPassenger.getDisplayId()});
 
         final int passengerUserId = 100;
-        mUpdatable.setDisplayAllowListForUser(
+        mDisplayTopology.setDisplayAllowListForUser(
                 passengerUserId, new int[]{mDisplay10ForPassenger.getDisplayId()});
 
         assertDisplayIsReassigned(passengerUserId, mDisplay0ForDriver, mDisplay10ForPassenger);
@@ -519,15 +627,15 @@ public class CarLaunchParamsModifierUpdatableTest {
 
     @Test
     public void testPassengerNotAllowedAfterUserSwitch() {
-        mUpdatable.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
+        mDisplayTopology.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
                 mDisplay11ForPassenger.getDisplayId()});
 
         int passengerUserId = 100;
-        mUpdatable.setDisplayAllowListForUser(
+        mDisplayTopology.setDisplayAllowListForUser(
                 passengerUserId, new int[]{mDisplay11ForPassenger.getDisplayId()});
         assertDisplayIsAllowed(passengerUserId, mDisplay11ForPassenger);
 
-        mModifier.handleCurrentUserSwitching(2);
+        mDisplayTopology.handleCurrentUserSwitching(2);
 
         assertDisplayIsReassigned(passengerUserId, mDisplay0ForDriver, mDisplay10ForPassenger);
         assertDisplayIsReassigned(passengerUserId, mDisplay11ForPassenger, mDisplay10ForPassenger);
@@ -535,15 +643,15 @@ public class CarLaunchParamsModifierUpdatableTest {
 
     @Test
     public void testPassengerNotAllowedAfterAssigningCurrentUser() {
-        mUpdatable.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
+        mDisplayTopology.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
                 mDisplay11ForPassenger.getDisplayId()});
 
         int passengerUserId = 100;
-        mUpdatable.setDisplayAllowListForUser(
+        mDisplayTopology.setDisplayAllowListForUser(
                 passengerUserId, new int[]{mDisplay11ForPassenger.getDisplayId()});
         assertDisplayIsAllowed(passengerUserId, mDisplay11ForPassenger);
 
-        mUpdatable.setDisplayAllowListForUser(
+        mDisplayTopology.setDisplayAllowListForUser(
                 UserHandle.USER_SYSTEM, new int[]{mDisplay11ForPassenger.getDisplayId()});
 
         assertDisplayIsReassigned(passengerUserId, mDisplay0ForDriver, mDisplay10ForPassenger);
@@ -552,18 +660,23 @@ public class CarLaunchParamsModifierUpdatableTest {
 
     @Test
     public void testPassengerDisplayRemoved() {
-        mUpdatable.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
+        mDisplayTopology.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
                 mDisplay11ForPassenger.getDisplayId()});
 
         final int passengerUserId = 100;
-        mUpdatable.setDisplayAllowListForUser(passengerUserId,
+        when(mUserManagerInternal.getUserAssignedToDisplay(DEFAULT_DISPLAY))
+                .thenReturn(passengerUserId);
+        mDisplayTopology.setDisplayAllowListForUser(passengerUserId,
                 new int[]{mDisplay10ForPassenger.getDisplayId(),
                         mDisplay11ForPassenger.getDisplayId()});
 
         assertDisplayIsAllowed(passengerUserId, mDisplay10ForPassenger);
         assertDisplayIsAllowed(passengerUserId, mDisplay11ForPassenger);
 
-        mUpdatable.getDisplayListener().onDisplayRemoved(mDisplay11ForPassenger.getDisplayId());
+        final ArgumentCaptor<DisplayManager.DisplayListener> displayListenerCaptor =
+                ArgumentCaptor.forClass(DisplayManager.DisplayListener.class);
+        verify(mDisplayManager).registerDisplayListener(displayListenerCaptor.capture(), any());
+        displayListenerCaptor.getValue().onDisplayRemoved(mDisplay11ForPassenger.getDisplayId());
 
         assertDisplayIsAllowed(passengerUserId, mDisplay10ForPassenger);
         assertDisplayIsReassigned(passengerUserId, mDisplay11ForPassenger, mDisplay10ForPassenger);
@@ -571,18 +684,18 @@ public class CarLaunchParamsModifierUpdatableTest {
 
     @Test
     public void testPassengerDisplayRemovedFromSetPassengerDisplays() {
-        mUpdatable.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
+        mDisplayTopology.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
                 mDisplay11ForPassenger.getDisplayId()});
 
         final int passengerUserId = 100;
-        mUpdatable.setDisplayAllowListForUser(passengerUserId,
+        mDisplayTopology.setDisplayAllowListForUser(passengerUserId,
                 new int[]{mDisplay10ForPassenger.getDisplayId(),
                         mDisplay11ForPassenger.getDisplayId()});
 
         assertDisplayIsAllowed(passengerUserId, mDisplay10ForPassenger);
         assertDisplayIsAllowed(passengerUserId, mDisplay11ForPassenger);
 
-        mUpdatable.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId()});
+        mDisplayTopology.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId()});
 
         assertDisplayIsAllowed(passengerUserId, mDisplay10ForPassenger);
         assertDisplayIsReassigned(passengerUserId, mDisplay11ForPassenger, mDisplay10ForPassenger);
@@ -590,11 +703,11 @@ public class CarLaunchParamsModifierUpdatableTest {
 
     @Test
     public void testIgnorePrivateDisplay() {
-        mUpdatable.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
+        mDisplayTopology.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
                 mDisplay11ForPassenger.getDisplayId()});
 
         final int passengerUserId = 100;
-        mUpdatable.setDisplayAllowListForUser(passengerUserId,
+        mDisplayTopology.setDisplayAllowListForUser(passengerUserId,
                 new int[]{mDisplay10ForPassenger.getDisplayId(),
                         mDisplay10ForPassenger.getDisplayId()});
 
@@ -604,13 +717,13 @@ public class CarLaunchParamsModifierUpdatableTest {
     @Test
     @Ignore("b/429003504") // TODO(b/429003504): update the test
     public void testDriverPassengerSwap() {
-        mUpdatable.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
+        mDisplayTopology.setPassengerDisplays(new int[]{mDisplay10ForPassenger.getDisplayId(),
                 mDisplay11ForPassenger.getDisplayId()});
 
         final int wasDriver = 10;
         final int wasPassenger = 11;
-        mModifier.handleCurrentUserSwitching(wasDriver);
-        mUpdatable.setDisplayAllowListForUser(wasPassenger,
+        mDisplayTopology.handleCurrentUserSwitching(wasDriver);
+        mDisplayTopology.setDisplayAllowListForUser(wasPassenger,
                 new int[]{mDisplay10ForPassenger.getDisplayId(),
                         mDisplay11ForPassenger.getDisplayId()});
 
@@ -623,8 +736,8 @@ public class CarLaunchParamsModifierUpdatableTest {
 
         final int driver = wasPassenger;
         final int passenger = wasDriver;
-        mModifier.handleCurrentUserSwitching(driver);
-        mUpdatable.setDisplayAllowListForUser(passenger,
+        mDisplayTopology.handleCurrentUserSwitching(driver);
+        mDisplayTopology.setDisplayAllowListForUser(passenger,
                 new int[]{mDisplay10ForPassenger.getDisplayId(),
                         mDisplay11ForPassenger.getDisplayId()});
 
@@ -641,6 +754,7 @@ public class CarLaunchParamsModifierUpdatableTest {
         // The launch request comes from the Activity in Virtual display.
         DisplayContent dc = mRootWindowContainer.getDisplayContentOrCreate(VIRTUAL_DISPLAY_ID_2);
         when(mActivityRecordSource.getDisplayContent()).thenReturn(dc);
+        mActivityRecordSource.mDisplayContent = dc;
         mActivityRecordActivity = buildActivityRecord("testPackage", "testActivity");
         mActivityRecordActivity.info.flags = ActivityInfo.FLAG_ALLOW_EMBEDDED;
 
@@ -653,6 +767,7 @@ public class CarLaunchParamsModifierUpdatableTest {
         // The launch request comes from the Activity in Virtual display.
         DisplayContent dc = mRootWindowContainer.getDisplayContentOrCreate(VIRTUAL_DISPLAY_ID_2);
         when(mActivityRecordSource.getDisplayContent()).thenReturn(dc);
+        mActivityRecordSource.mDisplayContent = dc;
         mActivityRecordActivity = buildActivityRecord("testPackage", "testActivity");
         // No setting of FLAG_ALLOW_EMBEDDED and mTask.
 
@@ -664,15 +779,22 @@ public class CarLaunchParamsModifierUpdatableTest {
         // The launch request comes from the Activity in Virtual display.
         DisplayContent dc = mRootWindowContainer.getDisplayContentOrCreate(VIRTUAL_DISPLAY_ID_2);
         when(mActivityRecordSource.getDisplayContent()).thenReturn(dc);
+        mActivityRecordSource.mDisplayContent = dc;
         mActivityRecordActivity = buildActivityRecord("testPackage", "testActivity");
         // No setting of FLAG_ALLOW_EMBEDDED.
         mTask = null;  // ATM will assign 'null' to 'task' argument for new task case.
 
-        assertDisplayIsAssigned(UserHandle.USER_SYSTEM, mDisplayArea0ForDriver);
+        mCurrentParams.mPreferredTaskDisplayArea = null;
+        assertThat(mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
+                mActivityRecordSource, /* options= */ null, /* request= */ null, PHASE_BOUNDS,
+                mCurrentParams, mOutParams))
+                .isEqualTo(LaunchParamsController.LaunchParamsModifier.RESULT_DONE);
+        assertThat(mOutParams.mPreferredTaskDisplayArea).isEqualTo(mDisplayArea0ForDriver);
     }
 
     @Test
     public void testSourceDisplayFromProcessDisplayIfAvailable() {
+        mActivityRecordActivity = mock(ActivityRecord.class);
         int userId = 108;
         String processName = "processName";
         int processUid = 11;
@@ -680,9 +802,9 @@ public class CarLaunchParamsModifierUpdatableTest {
                 .thenReturn(processName);
         when(mActivityRecordActivity.getUid())
                 .thenReturn(processUid);
-        mUpdatable.setPassengerDisplays(new int[]{mDisplay11ForPassenger.getDisplayId(),
+        mDisplayTopology.setPassengerDisplays(new int[]{mDisplay11ForPassenger.getDisplayId(),
                 mDisplay10ForPassenger.getDisplayId()});
-        mUpdatable.setDisplayAllowListForUser(userId,
+        mDisplayTopology.setDisplayAllowListForUser(userId,
                 new int[]{mDisplay10ForPassenger.getDisplayId()});
         WindowProcessController controller = mock(WindowProcessController.class);
         when(mActivityTaskManagerService.getProcessController(processName, processUid))
@@ -691,9 +813,11 @@ public class CarLaunchParamsModifierUpdatableTest {
                 .thenReturn(mDisplayArea10ForPassenger);
         mCurrentParams.mPreferredTaskDisplayArea = null;
         mTask.mUserId = userId;
+        int displayId10 = mDisplay10ForPassenger.getDisplayId();
+        when(mUserManagerInternal.getUserAssignedToDisplay(displayId10)).thenReturn(userId);
 
         assertThat(mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
-                mActivityRecordSource, /* options= */ null, /* request= */ null, /* phase= */ 0,
+                mActivityRecordSource, /* options= */ null, /* request= */ null, PHASE_DISPLAY,
                 mCurrentParams, mOutParams)).isEqualTo(TaskLaunchParamsModifier.RESULT_DONE);
         assertThat(mOutParams.mPreferredTaskDisplayArea)
                 .isEqualTo(mDisplayArea10ForPassenger);
@@ -701,6 +825,7 @@ public class CarLaunchParamsModifierUpdatableTest {
 
     @Test
     public void testSourceDisplayFromLaunchingDisplayIfAvailable() {
+        mActivityRecordActivity = mock(ActivityRecord.class);
         int userId = 108;
         int launchedFromPid = 1324;
         int launchedFromUid = 325;
@@ -708,9 +833,9 @@ public class CarLaunchParamsModifierUpdatableTest {
                 .thenReturn(launchedFromPid);
         when(mActivityRecordActivity.getLaunchedFromUid())
                 .thenReturn(launchedFromUid);
-        mUpdatable.setPassengerDisplays(new int[]{mDisplay11ForPassenger.getDisplayId(),
+        mDisplayTopology.setPassengerDisplays(new int[]{mDisplay11ForPassenger.getDisplayId(),
                 mDisplay10ForPassenger.getDisplayId()});
-        mUpdatable.setDisplayAllowListForUser(userId,
+        mDisplayTopology.setDisplayAllowListForUser(userId,
                 new int[]{mDisplay10ForPassenger.getDisplayId()});
         WindowProcessController controller = mock(WindowProcessController.class);
         when(mActivityTaskManagerService.getProcessController(launchedFromPid, launchedFromUid))
@@ -721,7 +846,7 @@ public class CarLaunchParamsModifierUpdatableTest {
         mTask.mUserId = userId;
 
         assertThat(mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
-                mActivityRecordSource, /* options= */ null, /* request= */ null, /* phase= */ 0,
+                mActivityRecordSource, /* options= */ null, /* request= */ null, PHASE_DISPLAY,
                 mCurrentParams, mOutParams)).isEqualTo(TaskLaunchParamsModifier.RESULT_DONE);
         assertThat(mOutParams.mPreferredTaskDisplayArea)
                 .isEqualTo(mDisplayArea10ForPassenger);
@@ -729,11 +854,12 @@ public class CarLaunchParamsModifierUpdatableTest {
 
     @Test
     public void testSourceDisplayFromCallingDisplayIfAvailable() {
+        mActivityRecordActivity = mock(ActivityRecord.class);
         int userId = 108;
         ActivityStarter.Request request = fakeRequest();
-        mUpdatable.setPassengerDisplays(new int[]{mDisplay11ForPassenger.getDisplayId(),
+        mDisplayTopology.setPassengerDisplays(new int[]{mDisplay11ForPassenger.getDisplayId(),
                 mDisplay10ForPassenger.getDisplayId()});
-        mUpdatable.setDisplayAllowListForUser(userId,
+        mDisplayTopology.setDisplayAllowListForUser(userId,
                 new int[]{mDisplay10ForPassenger.getDisplayId()});
         WindowProcessController controller = mock(WindowProcessController.class);
         when(mActivityTaskManagerService.getProcessController(request.realCallingPid,
@@ -743,9 +869,11 @@ public class CarLaunchParamsModifierUpdatableTest {
                 .thenReturn(mDisplayArea10ForPassenger);
         mCurrentParams.mPreferredTaskDisplayArea = null;
         mTask.mUserId = userId;
+        int displayId10 = mDisplay10ForPassenger.getDisplayId();
+        when(mUserManagerInternal.getUserAssignedToDisplay(displayId10)).thenReturn(userId);
 
         assertThat(mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
-                mActivityRecordSource, /* options= */ null, request, /* phase= */ 0, mCurrentParams,
+                mActivityRecordSource, /* options= */ null, request, PHASE_DISPLAY, mCurrentParams,
                 mOutParams)).isEqualTo(TaskLaunchParamsModifier.RESULT_DONE);
         assertThat(mOutParams.mPreferredTaskDisplayArea)
                 .isEqualTo(mDisplayArea10ForPassenger);
@@ -754,7 +882,7 @@ public class CarLaunchParamsModifierUpdatableTest {
     @Test
     public void testSourceDisplayIgnoredIfNotInAllowList() {
         ActivityStarter.Request request = fakeRequest();
-        mUpdatable.setPassengerDisplays(new int[]{mDisplay11ForPassenger.getDisplayId(),
+        mDisplayTopology.setPassengerDisplays(new int[]{mDisplay11ForPassenger.getDisplayId(),
                 mDisplay10ForPassenger.getDisplayId()});
         WindowProcessController controller = mock(WindowProcessController.class);
         when(mActivityTaskManagerService.getProcessController(anyString(), anyInt()))
@@ -767,7 +895,7 @@ public class CarLaunchParamsModifierUpdatableTest {
         mTask.mUserId = 10;
 
         assertThat(mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
-                mActivityRecordSource, /* options= */ null, request, /* phase= */ 0, mCurrentParams,
+                mActivityRecordSource, /* options= */ null, request, PHASE_DISPLAY, mCurrentParams,
                 mOutParams))
                 .isEqualTo(TaskLaunchParamsModifier.RESULT_DONE);
         assertThat(mOutParams.mPreferredTaskDisplayArea)
@@ -780,7 +908,7 @@ public class CarLaunchParamsModifierUpdatableTest {
         int invalidDisplayId = 999990;
 
         assertThrows(IllegalArgumentException.class,
-                () -> mUpdatable.setPersistentActivity(mapActivity,
+                () -> mModifier.setPersistentActivity(mapActivity,
                         invalidDisplayId, DisplayAreaOrganizer.FEATURE_DEFAULT_TASK_CONTAINER));
     }
 
@@ -790,7 +918,7 @@ public class CarLaunchParamsModifierUpdatableTest {
         int invalidFeatureId = 999990;
 
         assertThrows(IllegalArgumentException.class,
-                () -> mUpdatable.setPersistentActivity(mapActivity,
+                () -> mModifier.setPersistentActivity(mapActivity,
                         DEFAULT_DISPLAY, invalidFeatureId));
     }
 
@@ -799,7 +927,7 @@ public class CarLaunchParamsModifierUpdatableTest {
         ComponentName mapActivityName = new ComponentName("testMapPkg", "mapActivity");
         mActivityRecordActivity = buildActivityRecord(mapActivityName);
 
-        int ret = mUpdatable.setPersistentActivity(
+        int ret = mModifier.setPersistentActivity(
                 mapActivityName, DEFAULT_DISPLAY, FEATURE_MAP_ID);
         assertThat(ret).isEqualTo(CarActivityManager.RESULT_SUCCESS);
 
@@ -811,11 +939,11 @@ public class CarLaunchParamsModifierUpdatableTest {
         ComponentName mapActivityName = new ComponentName("testMapPkg", "mapActivity");
         mActivityRecordActivity = buildActivityRecord(mapActivityName);
 
-        int ret = mUpdatable.setPersistentActivity(
+        int ret = mModifier.setPersistentActivity(
                 mapActivityName, DEFAULT_DISPLAY, FEATURE_MAP_ID);
         assertThat(ret).isEqualTo(CarActivityManager.RESULT_SUCCESS);
         // Removes the existing persistent Activity assignment.
-        ret = mUpdatable.setPersistentActivity(mapActivityName, DEFAULT_DISPLAY,
+        ret = mModifier.setPersistentActivity(mapActivityName, DEFAULT_DISPLAY,
                 DisplayAreaOrganizer.FEATURE_UNDEFINED);
         assertThat(ret).isEqualTo(CarActivityManager.RESULT_SUCCESS);
 
@@ -827,21 +955,43 @@ public class CarLaunchParamsModifierUpdatableTest {
         ComponentName mapActivity = new ComponentName("testMapPkg", "mapActivity");
 
         assertThrows(ServiceSpecificException.class,
-                () -> mUpdatable.setPersistentActivity(mapActivity, DEFAULT_DISPLAY,
+                () -> mModifier.setPersistentActivity(mapActivity, DEFAULT_DISPLAY,
                         DisplayAreaOrganizer.FEATURE_UNDEFINED));
     }
 
     @Test
+    @EnableFlags(Flags.FLAG_ALIGN_DISPLAY_AREA_RESOLUTION)
+    public void testTaskDisplayArea_currentParamsHasDisplay_respectsOptions() {
+        mTask.mUserId = 11;
+        mDisplayTopology.setPassengerDisplays(
+                new int[]{PASSENGER_DISPLAY_ID_10, PASSENGER_DISPLAY_ID_11});
+        when(mUserManagerInternal.getUserAssignedToDisplay(PASSENGER_DISPLAY_ID_11))
+                .thenReturn(11);
+        mCurrentParams.mPreferredTaskDisplayArea = mDisplayArea0ForDriver;
+        when(mActivityOptions.getLaunchDisplayId()).thenReturn(PASSENGER_DISPLAY_ID_11);
+
+        // ActivityOptions resolves to passenger display 11 which is the same as
+        // CarLaunchHandlerMumdPolicy resolves for this passenger.
+        // No further modifications to outParams are made, yielding a RESULT_SKIP.
+        assertThat(mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
+                mActivityRecordSource, mActivityOptions, /* request= */ null, PHASE_DISPLAY,
+                mCurrentParams, mOutParams))
+                .isEqualTo(LaunchParamsController.LaunchParamsModifier.RESULT_SKIP);
+        assertThat(mOutParams.mPreferredTaskDisplayArea).isNull();
+    }
+
+    @Test
     public void testWindowingMode_forPassengerActivityOptions_updatedInParams() {
+        mActivityRecordActivity = mock(ActivityRecord.class);
         int userId = 108;
         int launchedFromPid = 1324;
         int launchedFromUid = 325;
         when(mActivityOptions.getLaunchWindowingMode()).thenReturn(6);
         when(mActivityRecordActivity.getLaunchedFromPid()).thenReturn(launchedFromPid);
         when(mActivityRecordActivity.getLaunchedFromUid()).thenReturn(launchedFromUid);
-        mUpdatable.setPassengerDisplays(new int[]{PASSENGER_DISPLAY_ID_11,
+        mDisplayTopology.setPassengerDisplays(new int[]{PASSENGER_DISPLAY_ID_11,
                 PASSENGER_DISPLAY_ID_10});
-        mUpdatable.setDisplayAllowListForUser(userId, new int[]{PASSENGER_DISPLAY_ID_10});
+        mDisplayTopology.setDisplayAllowListForUser(userId, new int[]{PASSENGER_DISPLAY_ID_10});
         WindowProcessController controller = mock(WindowProcessController.class);
         when(mActivityTaskManagerService.getProcessController(launchedFromPid, launchedFromUid))
                 .thenReturn(controller);
@@ -850,17 +1000,78 @@ public class CarLaunchParamsModifierUpdatableTest {
         mTask.mUserId = 108;
 
         assertThat(mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
-                mActivityRecordSource, mActivityOptions, /* request= */ null, /* phase= */ 0,
-                mCurrentParams, mOutParams)).isEqualTo(TaskLaunchParamsModifier.RESULT_DONE);
+                mActivityRecordSource, mActivityOptions, /* request= */ null,
+                PHASE_BOUNDS, mCurrentParams, mOutParams))
+                .isEqualTo(TaskLaunchParamsModifier.RESULT_DONE);
         assertThat(mOutParams.mPreferredTaskDisplayArea).isEqualTo(mDisplayArea10ForPassenger);
         assertThat(mOutParams.mWindowingMode).isEqualTo(6);
+    }
+
+    @Test
+    public void testWindowingMode_matchesTargetTda_resetsToUndefined() {
+        int userId = 100;
+        mDisplayTopology.setPassengerDisplays(new int[]{PASSENGER_DISPLAY_ID_10});
+        mDisplayTopology.setDisplayAllowListForUser(userId, new int[]{PASSENGER_DISPLAY_ID_10});
+        mTask.mUserId = userId;
+
+        // Target TDA has FULLSCREEN mode
+        spyOn(mDisplayArea10ForPassenger);
+        doReturn(WINDOWING_MODE_FULLSCREEN).when(mDisplayArea10ForPassenger).getWindowingMode();
+
+        // Options request FULLSCREEN mode
+        when(mActivityOptions.getLaunchWindowingMode()).thenReturn(WINDOWING_MODE_FULLSCREEN);
+
+        // Current display is different to trigger displayAreaChanged
+        mCurrentParams.mPreferredTaskDisplayArea = mDisplayArea0ForDriver;
+
+        mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
+                mActivityRecordSource, mActivityOptions, /* request= */ null,
+                PHASE_BOUNDS, mCurrentParams, mOutParams);
+
+        // Windowing mode should be reset to UNDEFINED because it matches target TDA
+        assertThat(mOutParams.mPreferredTaskDisplayArea).isEqualTo(mDisplayArea10ForPassenger);
+        assertThat(mOutParams.mWindowingMode).isEqualTo(WINDOWING_MODE_UNDEFINED);
+    }
+
+    @Test
+    public void testWindowingMode_nonRootLeafTask_parentInMultiWindow_resetsToUndefined() {
+        int userId = 100;
+        mDisplayTopology.setPassengerDisplays(new int[]{PASSENGER_DISPLAY_ID_10});
+        mDisplayTopology.setDisplayAllowListForUser(userId, new int[]{PASSENGER_DISPLAY_ID_10});
+        mTask.mUserId = userId;
+
+        // Task is a non-root leaf task
+        when(mTask.isRootTask()).thenReturn(false);
+        Task rootTask = mock(Task.class);
+        when(mTask.getRootTask()).thenReturn(rootTask);
+        // Parent (root) task is in multi-window mode
+        when(rootTask.inMultiWindowMode()).thenReturn(true);
+
+        // Options request FULLSCREEN mode
+        when(mActivityOptions.getLaunchWindowingMode()).thenReturn(WINDOWING_MODE_FULLSCREEN);
+
+        // Target TDA has something else (e.g. UNDEFINED) to not trigger the other reset logic
+        spyOn(mDisplayArea10ForPassenger);
+        doReturn(WINDOWING_MODE_FULLSCREEN).when(mDisplayArea10ForPassenger).getWindowingMode();
+
+        // Current display is different to trigger displayAreaChanged
+        mCurrentParams.mPreferredTaskDisplayArea = mDisplayArea0ForDriver;
+
+        mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
+                mActivityRecordSource, mActivityOptions, /* request= */ null,
+                PHASE_BOUNDS, mCurrentParams, mOutParams);
+
+        // Windowing mode should be reset to UNDEFINED because it's a non-root leaf task
+        // with parent in multi-window mode
+        assertThat(mOutParams.mPreferredTaskDisplayArea).isEqualTo(mDisplayArea10ForPassenger);
+        assertThat(mOutParams.mWindowingMode).isEqualTo(WINDOWING_MODE_UNDEFINED);
     }
 
     @Test
     public void testVisibleUserStartsButNoOccupantZoneIsAssigned() {
         // We have a Passenger display, but a visible user is started, but not an occupant zone is
         // assigned yet. This happens for Home when a visible user is started.
-        mUpdatable.setPassengerDisplays(
+        mDisplayTopology.setPassengerDisplays(
                 new int[]{PASSENGER_DISPLAY_ID_10, PASSENGER_DISPLAY_ID_11});
         int visibleUserId = 100;
         when(mUserManagerInternal.getUserAssignedToDisplay(PASSENGER_DISPLAY_ID_11))
@@ -873,7 +1084,7 @@ public class CarLaunchParamsModifierUpdatableTest {
 
     @Test
     public void testVisibleUserUsesMainDisplayAsFallback_whenLaunchedOnRandomDisplay() {
-        mUpdatable.setPassengerDisplays(
+        mDisplayTopology.setPassengerDisplays(
                 new int[]{PASSENGER_DISPLAY_ID_10, PASSENGER_DISPLAY_ID_11});
         int visibleUserId = 100;
         when(mUserManagerInternal.getUserAssignedToDisplay(PASSENGER_DISPLAY_ID_11))
@@ -889,7 +1100,7 @@ public class CarLaunchParamsModifierUpdatableTest {
 
     @Test
     public void testCallerDisplayButNoDisplayIsAssigned() {
-        mUpdatable.setPassengerDisplays(
+        mDisplayTopology.setPassengerDisplays(
                 new int[]{PASSENGER_DISPLAY_ID_10, OVERLAY_DISPLAY_ID_3});
         final int visibleUserId = 100;
         when(mUserManagerInternal.getUserAssignedToDisplay(OVERLAY_DISPLAY_ID_3))
@@ -902,7 +1113,7 @@ public class CarLaunchParamsModifierUpdatableTest {
 
     @Test
     public void testVisibleUserUsesMainDisplayAsFallback_whenCallerDisplayIsRandomDisplay() {
-        mUpdatable.setPassengerDisplays(
+        mDisplayTopology.setPassengerDisplays(
                 new int[]{PASSENGER_DISPLAY_ID_10, PASSENGER_DISPLAY_ID_11});
         final int visibleUserId = 100;
         when(mUserManagerInternal.getUserAssignedToDisplay(PASSENGER_DISPLAY_ID_11))
@@ -918,7 +1129,7 @@ public class CarLaunchParamsModifierUpdatableTest {
 
     @Test
     public void testDisplayFromSourceButNoDisplayIsAssigned() {
-        mUpdatable.setPassengerDisplays(
+        mDisplayTopology.setPassengerDisplays(
                 new int[]{PASSENGER_DISPLAY_ID_10, OVERLAY_DISPLAY_ID_3});
         final int visibleUserId = 100;
         when(mUserManagerInternal.getUserAssignedToDisplay(OVERLAY_DISPLAY_ID_3))
@@ -931,7 +1142,7 @@ public class CarLaunchParamsModifierUpdatableTest {
 
     @Test
     public void testVisibleUserUsesMainDisplayAsFallback_whenDisplayFromSourceIsRandomDisplay() {
-        mUpdatable.setPassengerDisplays(
+        mDisplayTopology.setPassengerDisplays(
                 new int[]{PASSENGER_DISPLAY_ID_10, PASSENGER_DISPLAY_ID_11});
         final int visibleUserId = 100;
         when(mUserManagerInternal.getUserAssignedToDisplay(PASSENGER_DISPLAY_ID_11))
@@ -953,49 +1164,85 @@ public class CarLaunchParamsModifierUpdatableTest {
     }
 
     @Test
-    public void testReparentLaunchBehavior_forNewTask_launchesInSourceRootTask() {
-        mUpdatable.setLaunchBehaviorForRootTask(mSourceRootTaskToken,
+    @EnableFlags(Flags.FLAG_RESPECT_DISPLAY_PHASE_IN_MODIFIERS)
+    public void testOnCalculate_respectDisplayPhase_returnsSkip() {
+        mActivityRecordActivity = buildActivityRecord("testPackage", "testActivity");
+        mModifier.setLaunchBehaviorForRootTask(mSourceRootTaskToken,
                 CarActivityManager.LAUNCH_BEHAVIOR_REPARENT_TO_SOURCE_ROOT_TASK);
 
         assertThat(mModifier.onCalculate(/* task= */ null, mWindowLayout, mActivityRecordActivity,
-                mActivityRecordSource, mActivityOptions, /* request= */ null, 0, mCurrentParams,
-                mOutParams)).isEqualTo(LaunchParamsController.LaunchParamsModifier.RESULT_DONE);
+                mActivityRecordSource, mActivityOptions, /* request= */ null,
+                PHASE_DISPLAY, mCurrentParams, mOutParams))
+                .isEqualTo(LaunchParamsController.LaunchParamsModifier.RESULT_SKIP);
+
+        assertThat(mOutParams.mPreferredRootTask).isNull();
+    }
+
+    @Test
+    @DisableFlags(Flags.FLAG_RESPECT_DISPLAY_PHASE_IN_MODIFIERS)
+    public void testOnCalculate_respectDisplayPhaseDisabled_doesNotSkip() {
+        mActivityRecordActivity = buildActivityRecord("testPackage", "testActivity");
+        mModifier.setLaunchBehaviorForRootTask(mSourceRootTaskToken,
+                CarActivityManager.LAUNCH_BEHAVIOR_REPARENT_TO_SOURCE_ROOT_TASK);
+
+        assertThat(mModifier.onCalculate(/* task= */ null, mWindowLayout, mActivityRecordActivity,
+                mActivityRecordSource, mActivityOptions, /* request= */ null,
+                PHASE_DISPLAY, mCurrentParams, mOutParams))
+                .isEqualTo(LaunchParamsController.LaunchParamsModifier.RESULT_DONE);
+
+        assertThat(mOutParams.mPreferredRootTask).isEqualTo(mSourceRootTask);
+    }
+
+    @Test
+    public void testReparentLaunchBehavior_forNewTask_launchesInSourceRootTask() {
+        mActivityRecordActivity = buildActivityRecord("testPackage", "testActivity");
+        mModifier.setLaunchBehaviorForRootTask(mSourceRootTaskToken,
+                CarActivityManager.LAUNCH_BEHAVIOR_REPARENT_TO_SOURCE_ROOT_TASK);
+
+        assertThat(mModifier.onCalculate(/* task= */ null, mWindowLayout, mActivityRecordActivity,
+                mActivityRecordSource, mActivityOptions, /* request= */ null,
+                PHASE_BOUNDS, mCurrentParams, mOutParams))
+                .isEqualTo(LaunchParamsController.LaunchParamsModifier.RESULT_DONE);
 
         assertThat(mOutParams.mPreferredRootTask).isEqualTo(mSourceRootTask);
     }
 
     @Test
     public void testReparentLaunchBehavior_forExistingTask_reparentsToSourceRootTask() {
-        mUpdatable.setLaunchBehaviorForRootTask(mSourceRootTaskToken,
+        mActivityRecordActivity = buildActivityRecord("testPackage", "testActivity");
+        mModifier.setLaunchBehaviorForRootTask(mSourceRootTaskToken,
                 CarActivityManager.LAUNCH_BEHAVIOR_REPARENT_TO_SOURCE_ROOT_TASK);
 
         assertThat(mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
-                mActivityRecordSource, mActivityOptions, /* request= */ null, 0, mCurrentParams,
-                mOutParams)).isEqualTo(LaunchParamsController.LaunchParamsModifier.RESULT_DONE);
+                mActivityRecordSource, mActivityOptions, /* request= */ null,
+                PHASE_BOUNDS, mCurrentParams, mOutParams))
+                .isEqualTo(LaunchParamsController.LaunchParamsModifier.RESULT_DONE);
 
         assertThat(mOutParams.mPreferredRootTask).isEqualTo(mSourceRootTask);
     }
 
     @Test
     public void testRemainInSourceLaunchBehavior_forNewTask_launchesInSourceRootTask() {
-        mUpdatable.setLaunchBehaviorForRootTask(mSourceRootTaskToken,
+        mActivityRecordActivity = buildActivityRecord("testPackage", "testActivity");
+        mModifier.setLaunchBehaviorForRootTask(mSourceRootTaskToken,
                 CarActivityManager.LAUNCH_BEHAVIOR_REMAIN_IN_SOURCE_ROOT_TASK);
 
         assertThat(mModifier.onCalculate(/* task= */ null, mWindowLayout, mActivityRecordActivity,
-                mActivityRecordSource, mActivityOptions, /* request= */ null, 0, mCurrentParams,
-                mOutParams)).isEqualTo(LaunchParamsController.LaunchParamsModifier.RESULT_DONE);
+                mActivityRecordSource, mActivityOptions, /* request= */ null,
+                PHASE_BOUNDS, mCurrentParams, mOutParams))
+                .isEqualTo(LaunchParamsController.LaunchParamsModifier.RESULT_DONE);
 
         assertThat(mOutParams.mPreferredRootTask).isEqualTo(mSourceRootTask);
     }
 
     @Test
     public void testRemainInSourceLaunchBehavior_forExistingTask_ignoresBehavior() {
-        mUpdatable.setLaunchBehaviorForRootTask(mSourceRootTaskToken,
+        mModifier.setLaunchBehaviorForRootTask(mSourceRootTaskToken,
                 CarActivityManager.LAUNCH_BEHAVIOR_REMAIN_IN_SOURCE_ROOT_TASK);
 
         mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
-                mActivityRecordSource, mActivityOptions, /* request= */ null, 0, mCurrentParams,
-                mOutParams);
+                mActivityRecordSource, mActivityOptions, /* request= */ null,
+                PHASE_BOUNDS, mCurrentParams, mOutParams);
 
         assertThat(mOutParams.mPreferredRootTask).isNull();
     }
@@ -1006,12 +1253,12 @@ public class CarLaunchParamsModifierUpdatableTest {
         intent.addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT);
         ActivityStarter.Request request = mock(ActivityStarter.Request.class);
         request.intent = intent;
-        mUpdatable.setLaunchBehaviorForRootTask(mSourceRootTaskToken,
+        mModifier.setLaunchBehaviorForRootTask(mSourceRootTaskToken,
                 CarActivityManager.LAUNCH_BEHAVIOR_REPARENT_TO_SOURCE_ROOT_TASK);
 
         mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
-                mActivityRecordSource, mActivityOptions, request, 0, mCurrentParams,
-                mOutParams);
+                mActivityRecordSource, mActivityOptions, request,
+                PHASE_BOUNDS, mCurrentParams, mOutParams);
 
         assertThat(mOutParams.mPreferredRootTask).isNull();
     }
@@ -1022,17 +1269,253 @@ public class CarLaunchParamsModifierUpdatableTest {
         Intent intent = getDisplayCompatRequiredActivity();
         mActivityRecordActivity = buildActivityRecord(intent.getComponent(), intent);
         // Setup root task launch behavior
-        mUpdatable.setLaunchBehaviorForRootTask(mSourceRootTaskToken,
+        mModifier.setLaunchBehaviorForRootTask(mSourceRootTaskToken,
                 CarActivityManager.LAUNCH_BEHAVIOR_REPARENT_TO_SOURCE_ROOT_TASK);
 
         // Act
         int result = mModifier.onCalculate(/* task= */ null, mWindowLayout, mActivityRecordActivity,
-                mActivityRecordSource, mActivityOptions, /* request= */ null, 0, mCurrentParams,
-                mOutParams);
+                mActivityRecordSource, mActivityOptions, /* request= */ null,
+                PHASE_BOUNDS, mCurrentParams, mOutParams);
 
         // Assert
         assertThat(result).isEqualTo(LaunchParamsController.LaunchParamsModifier.RESULT_DONE);
         assertThat(mOutParams.mPreferredRootTask).isEqualTo(mSourceRootTask);
         assertThat(mOutParams.mNeedsSafeRegionBounds).isTrue();
     }
+
+    @Test
+    public void testPersistentActivityOnRootTask_unknownActivity_returnsNull() {
+        List<ComponentName> activities = List.of(
+                ComponentName.unflattenFromString("com.example.app/com.example.app.MainActivity"),
+                ComponentName.unflattenFromString("com.example.app2/com.example.app2.MainActivity")
+        );
+        mModifier.setPersistentActivityOnRootTask(
+                activities, mSourceRootTaskToken, TEST_USER_ID);
+
+        mTask.mUserId = TEST_USER_ID;
+        mActivityRecordActivity = buildActivityRecord("com.example.app3",
+                "com.example.app3.MainActivity");
+
+        mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
+                mActivityRecordSource, mActivityOptions, /* request= */ null,
+                PHASE_BOUNDS, mCurrentParams,
+                mOutParams);
+
+        assertThat(mOutParams.mPreferredRootTask).isNull();
+    }
+
+    @Test
+    public void testPersistentActivityOnRootTask_setsPreferredRootTask() {
+        List<ComponentName> activities = List.of(
+                new ComponentName("com.example.app", "com.example.app.MainActivity"),
+                new ComponentName("com.example.app2", "com.example.app2.MainActivity")
+        );
+        mModifier.setPersistentActivityOnRootTask(
+                activities, mSourceRootTaskToken, TEST_USER_ID);
+
+        mTask.mUserId = TEST_USER_ID;
+        Task mockRootTask = mockTask(mSourceRootTaskToken,
+                DEFAULT_DISPLAY, TEST_USER_ID);
+        when(mockRootTask.getTask()).thenReturn(mSourceRootTask);
+
+        mActivityRecordActivity = buildActivityRecord(activities.get(0));
+        when(mActivityOptions.getLaunchDisplayId()).thenReturn(DEFAULT_DISPLAY);
+
+        mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
+                mActivityRecordSource, mActivityOptions, /* request= */ null,
+                PHASE_BOUNDS, mCurrentParams,
+                mOutParams);
+
+        assertThat(mOutParams.mPreferredRootTask).isEqualTo(mSourceRootTask);
+    }
+
+    @Test
+    public void testPersistentActivityOnRootTask_differentLaunchDisplayId_returnsNull() {
+        List<ComponentName> activities = List.of(
+                ComponentName.unflattenFromString("com.example.app/com.example.app.MainActivity")
+        );
+        mModifier.setPersistentActivityOnRootTask(
+                activities, mSourceRootTaskToken, TEST_USER_ID);
+
+        mTask.mUserId = TEST_USER_ID;
+        when(mActivityOptions.getLaunchDisplayId()).thenReturn(PASSENGER_DISPLAY_ID_10);
+        when(mSourceRootTask.getTaskDisplayArea()).thenReturn(mDisplayArea0ForDriver);
+
+        mActivityRecordActivity = buildActivityRecord(activities.get(0));
+
+        mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
+                mActivityRecordSource, mActivityOptions, /* request= */ null,
+                PHASE_BOUNDS, mCurrentParams,
+                mOutParams);
+
+        assertThat(mOutParams.mPreferredRootTask).isNull();
+    }
+
+    @Test
+    public void testPersistentActivityOnRootTask_differentUser_doesNothing() {
+        List<ComponentName> activities = List.of(
+                ComponentName.unflattenFromString("com.example.app/com.example.app.MainActivity")
+        );
+        mModifier.setPersistentActivityOnRootTask(
+                activities, mSourceRootTaskToken, TEST_USER_ID);
+
+        mTask.mUserId = TEST_USER_ID_2; // Passenger
+        when(mSourceRootTask.getTaskDisplayArea()).thenReturn(mDisplayArea0ForDriver);
+
+        mActivityRecordActivity = buildActivityRecord(activities.get(0));
+
+        mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
+                mActivityRecordSource, mActivityOptions, /* request= */ null,
+                PHASE_BOUNDS, mCurrentParams,
+                mOutParams);
+
+        assertThat(mOutParams.mPreferredRootTask).isNull();
+    }
+
+    @Test
+    public void testPersistentActivityOnRootTask_nullToken_removesAssociation() {
+        List<ComponentName> activities1 = List.of(
+                new ComponentName("com.example.app", "com.example.app.MainActivity"),
+                new ComponentName("com.example.app2", "com.example.app2.MainActivity")
+        );
+        List<ComponentName> activities2 = List.of(
+                new ComponentName("com.example.app3", "com.example.app3.MainActivity"),
+                new ComponentName("com.example.app4", "com.example.app4.MainActivity")
+        );
+
+        // Setup second root task
+        Task mockRootTask2 = mock(Task.class);
+        WindowContainer.RemoteToken rootTaskToken2 = new WindowContainer.RemoteToken(mockRootTask2);
+        mockRootTask2.mRemoteToken = rootTaskToken2;
+        when(mockRootTask2.getTaskDisplayArea()).thenReturn(mDisplayArea0ForDriver);
+        when(mockRootTask2.getDisplayId()).thenReturn(DEFAULT_DISPLAY);
+        when(mUserManagerInternal.getUserAssignedToDisplay(DEFAULT_DISPLAY))
+                .thenReturn(TEST_USER_ID);
+        when(mockRootTask2.getTask()).thenReturn(mockRootTask2);
+
+        mTask.mUserId = TEST_USER_ID;
+        // First set the association for both
+        mModifier.setPersistentActivityOnRootTask(
+                activities1, mSourceRootTaskToken, TEST_USER_ID);
+        mModifier.setPersistentActivityOnRootTask(
+                activities2, rootTaskToken2, TEST_USER_ID);
+
+        // Now remove it for the first list by passing null token
+        mModifier.setPersistentActivityOnRootTask(activities1, null, TEST_USER_ID);
+
+        // Act 1: Calculate for first activity
+        ActivityRecord activity1 = buildActivityRecord(activities1.get(0));
+        LaunchParamsController.LaunchParams outParams1 = new LaunchParamsController.LaunchParams();
+        mModifier.onCalculate(mTask, mWindowLayout, activity1,
+                mActivityRecordSource, mActivityOptions, /* request= */ null,
+                PHASE_BOUNDS, mCurrentParams,
+                outParams1);
+
+        // Act 2: Calculate for second activity
+        ActivityRecord activity2 = buildActivityRecord(activities2.get(0));
+        LaunchParamsController.LaunchParams outParams2 = new LaunchParamsController.LaunchParams();
+        mModifier.onCalculate(mTask, mWindowLayout, activity2,
+                mActivityRecordSource, mActivityOptions, /* request= */ null,
+                PHASE_BOUNDS, mCurrentParams,
+                outParams2);
+
+        // Assert
+        assertThat(outParams1.mPreferredRootTask).isNull();
+        assertThat(outParams2.mPreferredRootTask).isEqualTo(mockRootTask2);
+    }
+
+    @Test
+    public void testDynamicRedirection_toDisplayArea_viaRedirectExtra() {
+        when(mDisplay2Virtual.getUniqueId()).thenReturn("virtual:test");
+        ActivityStarter.Request request = new ActivityStarter.Request();
+        request.intent = new Intent();
+        request.intent.putExtra(LAUNCH_REDIRECT_ON_CONTAINER, "virtual:test");
+        mTask.mUserId = 10;
+
+        mCurrentParams.mPreferredTaskDisplayArea = null;
+        int result = mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
+                mActivityRecordSource, mActivityOptions, request, PHASE_BOUNDS,
+                mCurrentParams, mOutParams);
+
+        assertThat(result).isEqualTo(TaskLaunchParamsModifier.RESULT_DONE);
+        assertThat(mOutParams.mPreferredTaskDisplayArea).isEqualTo(mDisplayArea2Virtual);
+    }
+
+    @Test
+    public void testDynamicRedirection_toRootTask_viaTrampolineExtra() {
+        mTaskStackRepository.onRootTaskAppeared("test_root_task", mSourceRootTaskToken);
+        Task mockRootTask = mockTask(mSourceRootTaskToken,
+                DEFAULT_DISPLAY, UserHandle.USER_SYSTEM);
+        when(mockRootTask.getTask()).thenReturn(mSourceRootTask);
+
+        ActivityStarter.Request request = new ActivityStarter.Request();
+        request.intent = new Intent();
+        request.intent.putExtra(LAUNCH_CONTAINER_FOR_REDIRECTED_LAUNCH, "test_root_task");
+        mTask.mUserId = 10;
+
+        mCurrentParams.mPreferredTaskDisplayArea = null;
+        int result = mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
+                mActivityRecordSource, mActivityOptions, request, PHASE_BOUNDS,
+                mCurrentParams, mOutParams);
+
+        assertThat(result).isEqualTo(TaskLaunchParamsModifier.RESULT_DONE);
+        assertThat(mOutParams.mPreferredRootTask).isEqualTo(mSourceRootTask);
+    }
+
+    @Test
+    public void testTaskRouting_displayChanged_preferredRootTaskIsDescendant_appliesRootTask() {
+        mActivityRecordActivity = buildActivityRecord("testPackage", "testActivity");
+        mDisplayTopology.setPassengerDisplays(
+                new int[]{PASSENGER_DISPLAY_ID_10, PASSENGER_DISPLAY_ID_11});
+        int passengerUserId = 100;
+        mDisplayTopology.setDisplayAllowListForUser(passengerUserId,
+                new int[]{PASSENGER_DISPLAY_ID_10});
+
+        mTask.mUserId = passengerUserId;
+        when(mMockTask.getUserId()).thenReturn(passengerUserId);
+
+        mCurrentParams.mPreferredTaskDisplayArea = mDisplayArea0ForDriver;
+
+        mModifier.setLaunchBehaviorForRootTask(mSourceRootTaskToken,
+                CarActivityManager.LAUNCH_BEHAVIOR_REPARENT_TO_SOURCE_ROOT_TASK);
+
+        when(mSourceRootTask.isDescendantOf(mDisplayArea10ForPassenger)).thenReturn(true);
+
+        int result = mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
+                mActivityRecordSource, mActivityOptions, /* request= */ null,
+                PHASE_BOUNDS, mCurrentParams, mOutParams);
+
+        assertThat(result).isEqualTo(LaunchParamsController.LaunchParamsModifier.RESULT_DONE);
+        assertThat(mOutParams.mPreferredTaskDisplayArea).isEqualTo(mDisplayArea10ForPassenger);
+        assertThat(mOutParams.mPreferredRootTask).isEqualTo(mSourceRootTask);
+    }
+
+    @Test
+    public void testTaskRouting_displayChanged_preferredRootTaskNotDescendant_ignoresRootTask() {
+        mActivityRecordActivity = buildActivityRecord("testPackage", "testActivity");
+        mDisplayTopology.setPassengerDisplays(
+                new int[]{PASSENGER_DISPLAY_ID_10, PASSENGER_DISPLAY_ID_11});
+        int passengerUserId = 100;
+        mDisplayTopology.setDisplayAllowListForUser(passengerUserId,
+                new int[]{PASSENGER_DISPLAY_ID_10});
+
+        mTask.mUserId = passengerUserId;
+        when(mMockTask.getUserId()).thenReturn(passengerUserId);
+
+        mCurrentParams.mPreferredTaskDisplayArea = mDisplayArea0ForDriver;
+
+        mModifier.setLaunchBehaviorForRootTask(mSourceRootTaskToken,
+                CarActivityManager.LAUNCH_BEHAVIOR_REPARENT_TO_SOURCE_ROOT_TASK);
+
+        when(mSourceRootTask.isDescendantOf(mDisplayArea10ForPassenger)).thenReturn(false);
+
+        int result = mModifier.onCalculate(mTask, mWindowLayout, mActivityRecordActivity,
+                mActivityRecordSource, mActivityOptions, /* request= */ null,
+                PHASE_BOUNDS, mCurrentParams, mOutParams);
+
+        assertThat(result).isEqualTo(LaunchParamsController.LaunchParamsModifier.RESULT_DONE);
+        assertThat(mOutParams.mPreferredTaskDisplayArea).isEqualTo(mDisplayArea10ForPassenger);
+        assertThat(mOutParams.mPreferredRootTask).isNull();
+    }
 }
+

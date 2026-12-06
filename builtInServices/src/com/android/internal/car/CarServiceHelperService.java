@@ -38,11 +38,14 @@ import static com.android.internal.util.FrameworkStatsLog.CAR_WATCHDOG_KILL_STAT
 import static com.android.internal.util.FrameworkStatsLog.CAR_WATCHDOG_KILL_STATS_REPORTED__SYSTEM_STATE__UNKNOWN_SYSTEM_STATE;
 import static com.android.internal.util.function.pooled.PooledLambda.obtainMessage;
 import static com.android.server.wm.ActivityInterceptorCallback.PRODUCT_ORDERED_ID;
+import static com.android.window.flags.Flags.shellControlledLaunchParams;
 
+import android.annotation.Hide;
 import android.annotation.NonNull;
 import android.annotation.Nullable;
 import android.annotation.UserIdInt;
 import android.app.ActivityManager;
+import android.app.ActivityTaskManager;
 import android.app.admin.DevicePolicyManager;
 import android.app.admin.DevicePolicyManager.DevicePolicyOperation;
 import android.app.admin.DevicePolicyManager.OperationSafetyReason;
@@ -54,6 +57,7 @@ import android.automotive.watchdog.internal.ProcessIdentifier;
 import android.automotive.watchdog.internal.StateType;
 import android.car.builtin.util.EventLogHelper;
 import android.car.watchdoglib.CarWatchdogDaemonHelper;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.pm.UserInfo;
 import android.hardware.display.DisplayManager;
@@ -79,6 +83,7 @@ import android.util.TimeUtils;
 import android.view.Display;
 
 import com.android.car.internal.common.UserHelperLite;
+import com.android.car.internal.util.IndentingPrintWriter;
 import com.android.internal.annotations.GuardedBy;
 import com.android.internal.annotations.VisibleForTesting;
 import com.android.internal.car.os.Util;
@@ -96,12 +101,15 @@ import com.android.server.pm.UserManagerInternal.UserVisibilityListener;
 import com.android.server.utils.Slogf;
 import com.android.server.utils.TimingsTraceAndSlog;
 import com.android.server.wm.ActivityTaskManagerInternal;
-import com.android.server.wm.CarActivityInterceptorInterface;
-import com.android.server.wm.CarDisplayCompatHelper;
-import com.android.server.wm.CarDisplayCompatHelperInterface;
+import com.android.server.wm.ActivityTaskManagerService;
 import com.android.server.wm.CarDisplayCompatScaleProvider;
 import com.android.server.wm.CarLaunchParamsModifier;
-import com.android.server.wm.CarLaunchParamsModifierInterface;
+import com.android.server.wm.CarLaunchRedirectActivityInterceptor;
+import com.android.server.wm.CarLaunchRulesManager;
+import com.android.server.wm.CarLaunchUtils;
+import com.android.server.wm.CarServiceHelperTaskStackRepository;
+import com.android.server.wm.CarUserDisplayTopology;
+import com.android.server.wm.MediaTemplateActivityInterceptorForSuspension;
 import com.android.server.wm.WindowManagerInternal;
 import com.android.server.wm.WindowProcessController;
 import com.android.server.wm.WindowProcessControllerHelper;
@@ -131,9 +139,8 @@ import java.util.regex.Pattern;
 /**
  * System service side companion service for CarService. Starts car service and provide necessary
  * API for CarService. Only for car product.
- *
- * @hide
  */
+@Hide
 public class CarServiceHelperService extends SystemService
         implements Dumpable, DevicePolicySafetyChecker, CarServiceHelperInterface {
 
@@ -187,7 +194,7 @@ public class CarServiceHelperService extends SystemService
     private static final String DEFAULT_PROC_ROOT_DIR = "/proc";
 
     private static final boolean sVisibleBackgroundUsersEnabled =
-            UserManager.isVisibleBackgroundUsersEnabled();
+            UserManager.isVisibleBackgroundFullUsersEnabled();
 
     private static final Pattern sProcPidStatPattern = Pattern.compile(PROC_PID_STAT_PATTERN);
 
@@ -201,9 +208,13 @@ public class CarServiceHelperService extends SystemService
     @GuardedBy("mLock")
     private boolean mSystemBootCompleted;
 
+    private final CarUserDisplayTopology mDisplayTopology;
+    private final CarLaunchUtils mLaunchUtils;
     private final CarLaunchParamsModifier mCarLaunchParamsModifier;
+    private final CarLaunchRulesManager mCarLaunchRulesManager;
     private final CarActivityInterceptor mCarActivityInterceptor;
     private final CarDisplayCompatScaleProvider mCarDisplayCompatScaleProvider;
+    private final CarServiceHelperTaskStackRepository mTaskStackRepository;
     private final ActivityTaskManagerInternal mActivityTaskManagerInternal;
     private final DisplayManager mDisplayManager;
 
@@ -233,12 +244,22 @@ public class CarServiceHelperService extends SystemService
     private long mFirstUnlockedUserDuration;
 
     public CarServiceHelperService(Context context) {
+        this(context, new CarUserDisplayTopology(context), new CarLaunchUtils(context));
+    }
+
+    // TODO(b/387193964): Migrate to flexible constructor bodies and remove this constructor
+    // once Java 25 becomes the default.
+    private CarServiceHelperService(Context context, CarUserDisplayTopology displayTopology,
+            CarLaunchUtils launchUtils) {
         this(context,
-                new CarLaunchParamsModifier(context),
+                displayTopology,
+                launchUtils,
+                new CarLaunchParamsModifier(displayTopology, launchUtils),
+                shellControlledLaunchParams() ? new CarLaunchRulesManager(displayTopology) : null,
                 new CarWatchdogDaemonHelper(TAG),
                 /* carServiceHelperServiceUpdatable= */ null,
                 /* carDevicePolicySafetyChecker= */ null,
-                new CarActivityInterceptor(),
+                new CarActivityInterceptor(launchUtils),
                 new CarDisplayCompatScaleProvider(context),
                 DEFAULT_PROC_ROOT_DIR
         );
@@ -247,7 +268,10 @@ public class CarServiceHelperService extends SystemService
     @VisibleForTesting
     CarServiceHelperService(
             Context context,
+            CarUserDisplayTopology displayTopology,
+            CarLaunchUtils launchUtils,
             CarLaunchParamsModifier carLaunchParamsModifier,
+            @Nullable CarLaunchRulesManager carLaunchRulesManager,
             CarWatchdogDaemonHelper carWatchdogDaemonHelper,
             @Nullable CarServiceHelperServiceUpdatable carServiceHelperServiceUpdatable,
             @Nullable CarDevicePolicySafetyChecker carDevicePolicySafetyChecker,
@@ -257,23 +281,21 @@ public class CarServiceHelperService extends SystemService
         super(context);
 
         mContext = context;
+        mDisplayTopology = displayTopology;
+        mLaunchUtils = launchUtils;
         mHandlerThread.start();
         mHandler = new Handler(mHandlerThread.getLooper());
         mCarLaunchParamsModifier = carLaunchParamsModifier;
+        mCarLaunchRulesManager = carLaunchRulesManager;
         mCarActivityInterceptor = carActivityInterceptor;
         mCarDisplayCompatScaleProvider = carDisplayCompatScaleProvider;
+        mTaskStackRepository = new CarServiceHelperTaskStackRepository();
         mCarWatchdogDaemonHelper = carWatchdogDaemonHelper;
         mProcRootDir = procRootDir;
         try {
             if (carServiceHelperServiceUpdatable == null) {
                 Map<String, Object> interfaces = new ArrayMap<>();
                 interfaces.put(CarServiceHelperInterface.class.getSimpleName(), this);
-                interfaces.put(CarLaunchParamsModifierInterface.class.getSimpleName(),
-                        mCarLaunchParamsModifier.getBuiltinInterface());
-                interfaces.put(CarActivityInterceptorInterface.class.getSimpleName(),
-                        mCarActivityInterceptor.getBuiltinInterface());
-                interfaces.put(CarDisplayCompatHelperInterface.class.getSimpleName(),
-                        new CarDisplayCompatHelper(context));
                 mCarServiceHelperServiceUpdatable = (CarServiceHelperServiceUpdatable) Class
                         .forName(CSHS_UPDATABLE_CLASSNAME_STRING)
                         .getConstructor(Context.class, Map.class)
@@ -292,12 +314,16 @@ public class CarServiceHelperService extends SystemService
             Process.killProcess(Process.myPid());
             System.exit(10);
         }
-        mCarLaunchParamsModifier.setUpdatable(
-                mCarServiceHelperServiceUpdatable.getCarLaunchParamsModifierUpdatable());
-        mCarActivityInterceptor.setUpdatable(mCarServiceHelperServiceUpdatable
-                .getCarActivityInterceptorUpdatable());
-        mCarDisplayCompatScaleProvider.setUpdatable(mCarServiceHelperServiceUpdatable
-                .getCarDisplayCompatScaleProviderUpdatable());
+        mCarLaunchParamsModifier.setDependencies(mCarDisplayCompatScaleProvider,
+                mTaskStackRepository);
+
+        mCarActivityInterceptor.init(mLaunchUtils);
+        mCarActivityInterceptor.registerInterceptor(0,
+                new MediaTemplateActivityInterceptorForSuspension());
+        mCarActivityInterceptor.registerInterceptor(1, mCarDisplayCompatScaleProvider);
+        mCarActivityInterceptor.registerInterceptor(2,
+                new CarLaunchRedirectActivityInterceptor(context,
+                        mTaskStackRepository));
 
         UserManagerInternal umi = LocalServices.getService(UserManagerInternal.class);
         if (umi != null) {
@@ -327,7 +353,7 @@ public class CarServiceHelperService extends SystemService
                             : USER_LIFECYCLE_EVENT_TYPE_INVISIBLE;
                     mCarServiceHelperServiceUpdatable.sendUserLifecycleEvent(eventType,
                             /* userFrom= */ null, UserHandle.of(userId));
-                    mCarLaunchParamsModifier.handleUserVisibilityChanged(userId, visible);
+                    mDisplayTopology.handleUserVisibilityChanged(userId, visible);
                 }
             });
         } else {
@@ -388,9 +414,16 @@ public class CarServiceHelperService extends SystemService
         // call into launch params modifier via car service. So initialize car launch params
         // modifier as early as possible.
         // Since Car service helper service is started after PHASE_ACTIVITY_MANAGER_READY (meaning
-        // that all system services are ready by then), its safe to initialize
+        // that all system services are ready by then), it's safe to initialize
         // CarLaunchParamsModifier here.
-        mCarLaunchParamsModifier.init();
+        ActivityTaskManagerService atm =
+                (ActivityTaskManagerService) ActivityTaskManager.getService();
+        mLaunchUtils.init(atm);
+        mDisplayTopology.init(atm);
+        mCarLaunchParamsModifier.init(atm);
+        if (shellControlledLaunchParams()) {
+            mCarLaunchRulesManager.registerDefaultRules(atm);
+        }
     }
 
     private final WindowManagerInternal.WindowFocusChangeListener mWindowFocusChangeListener =
@@ -416,6 +449,8 @@ public class CarServiceHelperService extends SystemService
             TimeUtils.formatDuration(mFirstUnlockedUserDuration, pw); pw.println();
             pw.printf("Queued tasks: %d\n", mProcessTerminator.mQueuedTask);
             mCarServiceHelperServiceUpdatable.dump(pw, args);
+            mCarDisplayCompatScaleProvider.dump(
+                    new IndentingPrintWriter(pw));
             mCarDevicePolicySafetyChecker.dump(pw);
             return;
         }
@@ -486,7 +521,7 @@ public class CarServiceHelperService extends SystemService
         mCarServiceHelperServiceUpdatable.sendUserLifecycleEvent(USER_LIFECYCLE_EVENT_TYPE_STARTING,
                 /* userFrom= */ null, user.getUserHandle());
         int userId = user.getUserIdentifier();
-        mCarLaunchParamsModifier.handleUserStarting(userId);
+        mDisplayTopology.handleUserStarting(userId);
     }
 
     @Override
@@ -497,7 +532,7 @@ public class CarServiceHelperService extends SystemService
         mCarServiceHelperServiceUpdatable.sendUserLifecycleEvent(USER_LIFECYCLE_EVENT_TYPE_STOPPING,
                 /* userFrom= */ null, user.getUserHandle());
         int userId = user.getUserIdentifier();
-        mCarLaunchParamsModifier.handleUserStopped(userId);
+        mDisplayTopology.handleUserStopped(userId);
     }
 
     @Override
@@ -520,7 +555,8 @@ public class CarServiceHelperService extends SystemService
                 USER_LIFECYCLE_EVENT_TYPE_SWITCHING, from.getUserHandle(),
                 to.getUserHandle());
         int userId = to.getUserIdentifier();
-        mCarLaunchParamsModifier.handleCurrentUserSwitching(userId);
+        mDisplayTopology.handleCurrentUserSwitching(userId);
+        mCarDisplayCompatScaleProvider.handleCurrentUserSwitching(to.getUserHandle());
     }
 
     @Override
@@ -584,8 +620,8 @@ public class CarServiceHelperService extends SystemService
                     continue;
                 }
 
-                if (Watchdog.HAL_INTERFACES_OF_INTEREST.contains(info.interfaceName) ||
-                        CAR_HIDL_INTERFACES_OF_INTEREST.contains(info.interfaceName)) {
+                if (Watchdog.HAL_INTERFACES_OF_INTEREST.contains(info.interfaceName)
+                        || CAR_HIDL_INTERFACES_OF_INTEREST.contains(info.interfaceName)) {
                     pids.add(info.pid);
                 }
             }
@@ -628,9 +664,9 @@ public class CarServiceHelperService extends SystemService
         addInterestingAidlPids(pids);
 
         String[] nativeStacksOfInterest = Arrays.copyOf(Watchdog.NATIVE_STACKS_OF_INTEREST,
-            Watchdog.NATIVE_STACKS_OF_INTEREST.length + CAR_NATIVE_STACKS_OF_INTEREST.length);
+                Watchdog.NATIVE_STACKS_OF_INTEREST.length + CAR_NATIVE_STACKS_OF_INTEREST.length);
         System.arraycopy(CAR_NATIVE_STACKS_OF_INTEREST, 0, nativeStacksOfInterest,
-            Watchdog.NATIVE_STACKS_OF_INTEREST.length, CAR_NATIVE_STACKS_OF_INTEREST.length);
+                Watchdog.NATIVE_STACKS_OF_INTEREST.length, CAR_NATIVE_STACKS_OF_INTEREST.length);
         int[] nativePids = Process.getPidsForCommands(nativeStacksOfInterest);
         if (nativePids != null) {
             for (int i : nativePids) {
@@ -726,6 +762,74 @@ public class CarServiceHelperService extends SystemService
         Slogf.w(TAG, "Service manager doesn't have the AIDL VHAL service instance for interface"
                 + " prefix %s", AIDL_VHAL_INTERFACE_PREFIX);
         return INVALID_PID;
+    }
+
+    @Override
+    public void onRootTaskCreated(String name, IBinder rootTaskToken) {
+        mTaskStackRepository.onRootTaskCreated(name, rootTaskToken);
+    }
+
+    @Override
+    public void onRootTaskAppeared(String name, IBinder rootTaskToken) {
+        mTaskStackRepository.onRootTaskAppeared(name, rootTaskToken);
+    }
+
+    @Override
+    public void onRootTaskVanished(String name) {
+        mTaskStackRepository.onRootTaskVanished(name);
+    }
+
+    @Nullable
+    @Override
+    public android.content.res.CompatScaleWrapper getCompatScaleForUser(
+            @NonNull String packageName, @UserIdInt int userId) {
+        return mCarDisplayCompatScaleProvider.getCompatScaleForUser(packageName, userId);
+    }
+
+    @Override
+    public boolean requiresDisplayCompat(@NonNull String packageName, @UserIdInt int userId) {
+        return mCarDisplayCompatScaleProvider.requiresDisplayCompat(packageName, userId);
+    }
+
+    @Override
+    public float getDensityScaleFactor(
+            @NonNull String packageName, @UserIdInt int userId, int displayId) {
+        return mCarDisplayCompatScaleProvider.getDensityScaleFactor(packageName, userId, displayId);
+    }
+
+    @Override
+    public void setDensityScaleFactor(@NonNull String packageName, @UserIdInt int userId,
+            int displayId, float densityScaleFactor) {
+        mCarDisplayCompatScaleProvider.setDensityScaleFactor(
+                packageName, userId, displayId, densityScaleFactor);
+    }
+
+    @Override
+    public void setDisplayAllowlistForUser(int userId, int[] displayIds) {
+        mDisplayTopology.setDisplayAllowListForUser(userId, displayIds);
+    }
+
+    @Override
+    public void setPassengerDisplays(int[] displayIdsForPassenger) {
+        mDisplayTopology.setPassengerDisplays(displayIdsForPassenger);
+    }
+
+    @Override
+    public int setPersistentActivity(ComponentName activity, int displayId,
+            int featureId) {
+        return mCarLaunchParamsModifier.setPersistentActivity(activity, displayId, featureId);
+    }
+
+    @Override
+    public void setPersistentActivitiesOnRootTask(
+            @NonNull List<ComponentName> activities,
+            IBinder rootTaskToken, @UserIdInt int userId) {
+        mCarLaunchParamsModifier.setPersistentActivityOnRootTask(activities, rootTaskToken, userId);
+    }
+
+    @Override
+    public void setLaunchBehaviorForRootTask(IBinder rootTaskToken, int behavior) {
+        mCarLaunchParamsModifier.setLaunchBehaviorForRootTask(rootTaskToken, behavior);
     }
 
     @VisibleForTesting
@@ -1046,8 +1150,9 @@ public class CarServiceHelperService extends SystemService
 
                             for (int i = 0; i < processIdentifiers.size(); i++) {
                                 ProcessIdentifier processIdentifier = processIdentifiers.get(i);
-                                if (getProcessInfo(processIdentifier.pid).name
-                                        != ProcessInfo.UNKNOWN_PROCESS) {
+                                int pid = processIdentifier.pid;
+                                ProcessInfo processInfo = getProcessInfo(pid);
+                                if (processInfo.doMatch(pid, processIdentifier.startTimeMillis)) {
                                     processIdentifiersNotKilled.add(processIdentifier);
                                 }
                             }

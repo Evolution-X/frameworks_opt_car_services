@@ -45,10 +45,6 @@ import android.util.ArrayMap;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 
 import com.android.internal.car.CarServiceHelperInterface;
-import com.android.server.wm.CarActivityInterceptorInterface;
-import com.android.server.wm.CarDisplayCompatHelperInterface;
-import com.android.server.wm.CarDisplayCompatScaleProviderUpdatableImpl;
-import com.android.server.wm.CarLaunchParamsModifierInterface;
 
 import org.junit.Before;
 import org.junit.Rule;
@@ -76,24 +72,15 @@ public final class CarServiceHelperServiceUpdatableImplTest
     @Mock
     private CarServiceHelperInterface mCarServiceHelperInterface;
     @Mock
-    private CarLaunchParamsModifierInterface mCarLaunchParamsModifierInterface;
-    @Mock
-    private CarActivityInterceptorInterface mCarActivityInterceptorInterface;
-    @Mock
-    private CarDisplayCompatHelperInterface mCarDisplayCompatHelperInterface;
-    @Mock
     private ICar mICarBinder;
     @Mock
     private IBinder mIBinder;
-    @Mock
-    private CarDisplayCompatScaleProviderUpdatableImpl mCarDisplayCompatScaleProviderUpdatableImpl;
     @Rule
     public final SetFlagsRule mSetFlagsRule = new SetFlagsRule();
 
     private CarServiceHelperServiceUpdatableImpl mCarServiceHelperServiceUpdatableImpl;
 
     public CarServiceHelperServiceUpdatableImplTest() {
-        super(CarServiceHelperServiceUpdatableImpl.TAG);
     }
 
     @Before
@@ -101,12 +88,6 @@ public final class CarServiceHelperServiceUpdatableImplTest
         Map<String, Object> interfaces = new ArrayMap<>();
         interfaces.put(CarServiceHelperInterface.class.getSimpleName(),
                 mCarServiceHelperInterface);
-        interfaces.put(CarLaunchParamsModifierInterface.class.getSimpleName(),
-                mCarLaunchParamsModifierInterface);
-        interfaces.put(CarActivityInterceptorInterface.class.getSimpleName(),
-                mCarActivityInterceptorInterface);
-        interfaces.put(CarDisplayCompatHelperInterface.class.getSimpleName(),
-                mCarDisplayCompatHelperInterface);
         interfaces.put(CarServiceProxy.class.getSimpleName(), mCarServiceProxy);
 
         mCarServiceHelperServiceUpdatableImpl = new CarServiceHelperServiceUpdatableImpl(
@@ -253,9 +234,7 @@ public final class CarServiceHelperServiceUpdatableImplTest
     public void requiresDisplayCompatForUser_returnsTrue() {
         int userId = 42;
         String pkgName = "com.test.packagename";
-        mCarServiceHelperServiceUpdatableImpl.setCarDisplayCompatScaleProviderUpdatableImpl(
-                mCarDisplayCompatScaleProviderUpdatableImpl);
-        when(mCarDisplayCompatScaleProviderUpdatableImpl
+        when(mCarServiceHelperInterface
                 .requiresDisplayCompat(eq(pkgName), eq(userId))).thenReturn(true);
 
         boolean result = mCarServiceHelperServiceUpdatableImpl.mHelper
@@ -269,9 +248,7 @@ public final class CarServiceHelperServiceUpdatableImplTest
     public void requiresDisplayCompatForUser_returnsFalse() {
         int userId = 42;
         String pkgName = "com.test.packagename";
-        mCarServiceHelperServiceUpdatableImpl.setCarDisplayCompatScaleProviderUpdatableImpl(
-                mCarDisplayCompatScaleProviderUpdatableImpl);
-        when(mCarDisplayCompatScaleProviderUpdatableImpl
+        when(mCarServiceHelperInterface
                 .requiresDisplayCompat(eq(pkgName), eq(userId))).thenReturn(false);
 
         boolean result = mCarServiceHelperServiceUpdatableImpl.mHelper
